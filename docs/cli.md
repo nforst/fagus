@@ -196,6 +196,47 @@ $ fagus merge invoice.pdf terms.pdf --pages 5 -o out.pdf
 Error: terms.pdf has 4 pages, not page 5
 ```
 
+## Sign a PDF file
+
+```sh
+fagus sign <PDF> --output <OUTPUT> --sign-p12 <FILE> [OPTIONS]
+```
+
+`fagus sign` signs a finished PDF file, made by Fagus or by another program, as it is: as an
+incremental update, so that the file stays byte for byte the start of the signed one (see
+[pdf.md](pdf.md#sign-a-finished-pdf) for what is kept and when a file is refused). A file signed
+already gets another signature beside its own.
+
+```sh
+# an invoice stored when it was issued, signed now
+FAGUS_SIGN_PASSWORD="$(cat /run/secrets/signing-password)" \
+  fagus sign 2026-0042.pdf -o 2026-0042-signed.pdf \
+  --sign-p12 /run/secrets/signing.p12 --sign-reason Rechnung
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-o`, `--output <FILE>` | required | The signed PDF file to write |
+| `--sign-p12 <FILE>` | required | The PKCS#12 file to sign with, as for `render`; the password comes from `FAGUS_SIGN_PASSWORD` or `--sign-password-file` |
+| `--sign-password-file`, `--sign-name`, `--sign-reason`, `--sign-location`, `--sign-contact`, `--sign-certify` | none | As for `render` |
+| `--password <PASSWORD>` | `FAGUS_PDF_PASSWORD` | The user or the owner password of an encrypted file |
+| `--password-file <FILE>` | none | A file whose first line is the password of an encrypted file |
+| `--time <DATE>` | now | The time of signing, e.g. `2026-11-13T12:00:00Z` |
+| `--memory-budget <MIB>`, `--time-limit <SECONDS>` | as for `merge` | The [limits](#limits) of the signing; the file counts against the budget |
+| `--no-sandbox`, `--memory-limit`, `--cpu-limit` | | As for `render`; in the [sandbox](#sandbox) the files are read before it starts |
+
+The signature is invisible: `--sign-element` needs the HTML of a document and is refused. Place a
+visible signature in an area of a page through the PHP package or the worker. A file that cannot
+be signed ends the command with exit code 1 and says why; nothing is written then.
+
+```text
+$ fagus sign signed.pdf -o out.pdf --sign-p12 signing.p12 --sign-certify no-changes
+Error: signing signed.pdf
+
+Caused by:
+    the PDF could not be signed: a certification signature must be the first signature of the PDF
+```
+
 ## Read and write
 
 The input is a file path; `fagus render` does not read from standard input. Write the HTML to a
@@ -225,7 +266,7 @@ before are printed too, ahead of the error.
 | Code | Meaning |
 |---|---|
 | `0` | The PDF was written, or help or the version was printed |
-| `1` | Rendering or merging failed: the input or a font directory could not be read, a PDF to merge could not be merged, the document was refused (PDF/A, PDF/UA), it exceeded its memory budget or time limit, `--strict` found diagnostics, `--created` is not a date, the PKCS#12 file or its password is wrong, or the PDF could not be written or signed. The reason goes to standard error, after `Error:` |
+| `1` | Rendering, merging or signing failed: the input or a font directory could not be read, a PDF to merge could not be merged, a PDF to sign could not be signed, the document was refused (PDF/A, PDF/UA), it exceeded its memory budget or time limit, `--strict` found diagnostics, `--created` is not a date, the PKCS#12 file or its password is wrong, or the PDF could not be written or signed. The reason goes to standard error, after `Error:` |
 | `2` | The command line is wrong: an unknown option, a missing `--output` or input, a value that is not allowed (`--pdfa 5b`) |
 
 `fagus merge` also fails with exit code 1 for `--pages` that are no pages (`--pages 0`), that come

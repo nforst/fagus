@@ -311,6 +311,29 @@ Unknown PDF/A level '4z'. The levels are '1b', '2b', '2u', '2a', '3b', '3u', '3a
 `pdfA()` got a string that is not a level. It throws a `Fagus\Exception\InvalidArgumentException`
 when it is called, before anything is rendered. Pass one of the levels, or a `Conformance` case.
 
+### A binary that cannot sign finished PDFs
+
+```text
+The fagus binary `/usr/local/bin/fagus` (version 1.3.0) cannot sign finished PDFs, which needs version 1.4.0 or later. Install the binary of the package's release with `vendor/bin/fagus-install` (in Laravel: `php artisan fagus:install`), or point FAGUS_BINARY at the binary of version 1.4.0.
+```
+
+`Fagus::sign()` was rendered with a binary older than signing finished PDFs
+([pdf.md](pdf.md#sign-a-finished-pdf)). Nothing is sent to it, and it goes on rendering
+documents. Use the binary of the package's release.
+
+### A finished PDF cannot be signed
+
+```text
+the PDF's cross-reference sections could not be read
+```
+
+A `RenderException` from `Fagus::sign()`: the PDF is no PDF or damaged, or its cross-reference
+streams use a predictor (`/DecodeParms`), which Fagus cannot read yet; passing it through
+`qpdf --object-streams=disable in.pdf out.pdf` writes a cross-reference table instead, which
+Fagus reads. The other refusals say why: a missing password, a certification that allows no
+changes, a page the area of a visible signature names that the PDF lacks
+([pdf.md](pdf.md#sign-a-finished-pdf)).
+
 ### A PDF cannot be merged
 
 ```text

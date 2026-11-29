@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Sign a finished PDF, made by Fagus earlier or by any other program, as it is: as an incremental update, so that the PDF stays byte for byte the start of the signed one, as for an invoice stored when it was issued and signed later. `Fagus::sign($pdf, $signature)` and `Fagus::signFile($path, $signature)` in PHP, returning a `Sign` with `password()`, `render()`, `bytes()`, `save()`, `inline()` and `download()`; `Fagus::sign()` in Laravel, which also takes `PendingPdf`s and returns a `PendingSign` with responses, `store()` and `signFromDisk()`; `fagus sign in.pdf -o out.pdf --sign-p12 …` on the command line, with the signing options of `render`; `Sign` and `fagus::sign` in Rust; and the message `G` in the worker protocol, which asks `S`, `T` and `V` as a render does and is answered with `P` or `E`. Every kind of signature of a render works (PAdES B-B to B-LTA, a signer of the caller's own, timestamps, validation data, certification), invisible or placed with `visibleAt()` in an area of a page, in points from the top left corner of the page as it shows, whatever its rotation; `visibleOn()` needs the HTML of a document and is refused. Pages, links, form fields, tags, attachments and metadata are kept, a PDF/A stays the PDF/A of its level (checked by veraPDF in the release gates, signed Factur-X invoices by Mustang too), a PDF/UA stays PDF/UA with an invisible signature (a visible one is not tagged yet), and an encrypted PDF is signed with one of its passwords and keeps its encryption. A PDF signed already gets another signature beside its own; a PDF certified to allow no changes is refused, as is a certification of a PDF signed already. The memory budget and time limit of a merge apply. PDFs whose cross-reference streams use a predictor cannot be read yet. Protocol 1 stays: a worker older than 1.4.0 answers `G` with an `E` without `id`, and the PHP package refuses to sign with such a binary before it sends anything, with an `EngineException` ([pdf.md](docs/pdf.md#sign-a-finished-pdf)).
+
 ## [1.3.0] - 2026-11-30
 
 ### Added

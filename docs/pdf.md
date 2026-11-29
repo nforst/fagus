@@ -1226,6 +1226,60 @@ timestamp of the signature and fails with ``the timestamp is not one of this sig
 not. It reserves 12 KiB for the token; should an authority's be larger, it signs once more with
 room for it, so the callbacks may be called twice for one document.
 
+### Sign a finished PDF
+
+`Fagus::sign()` signs a PDF that is finished already, made by Fagus earlier or by any other
+program: an invoice stored when it was issued and signed later, once the key is at hand, or a PDF
+from another system that must leave signed. The PDF is signed as it is, as an incremental update:
+its bytes stay the start of the signed file, so a hash or an archive copy of it still matches what
+the signature covers.
+
+```php
+use Fagus\Fagus;
+use Fagus\Signature;
+
+$signature = Signature::fromPkcs12('/run/secrets/signing.p12', $password)->reason('Rechnung');
+
+Fagus::sign($storedPdf, $signature)->save('invoice-signed.pdf');       // PDF bytes or a Pdf
+Fagus::signFile('storage/invoice.pdf', $signature)->save('signed.pdf'); // a file, read now
+```
+
+Everything of [Sign the PDF](#sign-the-pdf) applies: PAdES B-B to B-LTA, a key in a PKCS#12 file
+or one the caller holds (`withSigner()`), timestamps, validation data and certification. What
+differs:
+
+- **The PDF stays as it is.** Its pages, links, form fields, tags, attachments (the invoice XML
+  of Factur-X) and metadata are kept; a PDF/A stays the PDF/A of its level, with the signature
+  invisible or visible. A PDF/UA stays PDF/UA with an invisible signature only: a visible one
+  is a form field that is not tagged, which PDF/UA requires (ISO 14289-1, 7.18).
+- **A visible signature shows in an area of a page.** `visibleAt($page, $x, $y, $width, $height)`
+  places it in points from the top left corner of the page as it shows, whatever the page's
+  rotation or `/UserUnit`. `visibleOn()` needs the HTML of a document to find the element in, so
+  a finished PDF refuses it. A signature without either is invisible.
+- **A PDF signed already gets another signature** beside the ones it has, which stay valid, as for
+  an invoice the issuer signed and an approver signs again. A PDF certified to allow no changes
+  (`Certification::NoChanges`) is refused, as is `certify()` for a PDF signed already: a
+  certification must be the first signature.
+- **An encrypted PDF needs one of its passwords**, the user or the owner password:
+  `->password($password)`. The signed PDF keeps its encryption and its permissions.
+
+The same size and time limits apply as to a merge: the PDF and what is read of it count against
+the memory budget. A PDF that cannot be signed throws a `RenderException` that says why:
+
+| Message | Why |
+|---|---|
+| ``the PDF's cross-reference sections could not be read`` | It is no PDF, it is damaged, or its cross-reference streams use a predictor, which Fagus cannot read yet |
+| `the PDF is encrypted, and its password was not given` | `password()` is missing or wrong |
+| `the PDF is certified to allow no changes, so it cannot be signed again` | A certification of `NoChanges` |
+| `the PDF is certified already` | `certify()` for a PDF with a certification |
+| `a certification signature must be the first signature of the PDF` | `certify()` for a PDF signed already |
+| ``a signature can only show in an element of HTML Fagus renders: give an area of a page instead`` | `visibleOn()` |
+| `the area of the signature is not on a page of the PDF (page 3)` | `visibleAt()` names a page the PDF lacks |
+
+Signing a finished PDF needs a binary of 1.4.0 or later; on the command line it is `fagus sign`
+([cli.md](cli.md#sign-a-pdf-file)), in Rust `fagus::sign` ([rust.md](rust.md#sign-a-finished-pdf)),
+and in Laravel `Fagus::sign()` returns a `PendingSign` ([laravel.md](laravel.md#sign-a-finished-pdf)).
+
 ### On the command line and in Rust
 
 `fagus render --sign-p12 signing.p12` signs with a PKCS#12 file; the password comes from the

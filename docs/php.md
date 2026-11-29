@@ -5,6 +5,7 @@ The PHP API lives in the namespace `Fagus\` (`php/fagus/src`). It has five parts
 - `Fagus`: static entry points and the shared engine.
 - `Document`: a document to render, built step by step.
 - `Merge`: finished PDFs to merge into one.
+- `Sign`: a finished PDF to sign.
 - `Pdf`: the rendered or merged PDF with its page count, diagnostics and timings.
 - `Engine`: the `fagus` binary, running as a worker process.
 
@@ -67,6 +68,16 @@ rendered `Pdf`s. Same as `Merge::of()`; see [`Merge`](#merge).
 
 ```php
 Fagus::merge([$invoice, file_get_contents('terms.pdf')])->save('invoice-with-terms.pdf');
+```
+
+### `Fagus::sign(Pdf|string $pdf, Signature $signature): Sign`
+
+A finished PDF to sign as it is, as an incremental update: a PDF file as a string or a rendered
+`Pdf`. Same as `Sign::of()`; see [`Sign`](#sign). `Fagus::signFile(string $path, Signature
+$signature)` reads the PDF from a file, as `Sign::file()`.
+
+```php
+Fagus::sign(file_get_contents('invoice.pdf'), $signature)->save('invoice-signed.pdf');
 ```
 
 ### `Fagus::engine(): Engine`
@@ -548,6 +559,45 @@ and `keepTags()` need a binary of 1.3.0 or later, which an older one would ignor
 `render()` throws an `EngineException` before it sends anything ("The fagus binary `…` (version
 1.2.1) cannot keep the links and tags of merged PDFs, which needs version 1.3.0 or later.").
 
+## `Sign`
+
+`Fagus\Sign` signs a finished PDF, made by Fagus earlier or by any other program, in the worker.
+The PDF is signed as it is, as an incremental update, so that it stays byte for byte the start of
+the signed one. What is kept, what a visible signature can be and when a PDF is refused is
+described in [pdf.md](pdf.md#sign-a-finished-pdf). Every method returns a changed copy.
+
+```php
+use Fagus\Fagus;
+use Fagus\Signature;
+
+$signed = Fagus::sign($storedPdf, Signature::fromPkcs12('signing.p12', $password)
+        ->reason('Rechnung')
+        ->visibleAt(1, 380, 760, 180, 50))   // page 1, x, y, width, height in points
+    ->render();
+```
+
+| Method | Description |
+|---|---|
+| `Sign::of(Pdf\|string $pdf, Signature $signature): Sign` | The PDF `$pdf` (the data of a PDF file or a rendered `Pdf`, never a path), to sign with `$signature`. |
+| `Sign::file(string $path, Signature $signature): Sign` | The PDF file at `$path`, read now. Throws a `FagusException` ("The PDF file `…` could not be read.") if it cannot be read. |
+| `password(?string $password): Sign` | The user or the owner password of an encrypted PDF; either opens it. |
+| `render(?Engine $engine = null): Pdf` | Signs the PDF with `$engine` or `Fagus::engine()`. |
+| `bytes(?Engine $engine = null): string` | Signs and returns the signed PDF file. |
+| `save(string $path, ?Engine $engine = null): Pdf` | Signs and writes the PDF to `$path`. |
+| `inline(string $filename = 'document.pdf', ?Engine $engine = null): Pdf` | Signs and sends the PDF to the browser to show it, as `Pdf::inline()`. |
+| `download(string $filename = 'document.pdf', ?Engine $engine = null): Pdf` | Signs and sends the PDF as a download, as `Pdf::download()`. |
+
+The signature is any [`Signature`](#signature), with a signer of the caller's own
+(`withSigner()`), a timestamp authority and validation data as for a document, but placed with
+`visibleAt()` or not at all: `visibleOn()` is refused. The `Pdf` has its `bytes()`, `pages()`,
+no diagnostics, and `timings()` with only `pdf`. A PDF that cannot be signed throws a `RenderException` that says
+why ([pdf.md](pdf.md#sign-a-finished-pdf)). The engine's [limits](#limits) apply as to a
+document.
+
+Signing a finished PDF needs a binary of 1.4.0 or later. With an older one, `render()` throws an
+`EngineException` before it sends anything: "The fagus binary `…` (version 1.3.0) cannot sign
+finished PDFs, which needs version 1.4.0 or later." The worker goes on rendering documents.
+
 ## `Pdf`
 
 `Fagus\Pdf` is a final readonly class: a rendered (or [merged](#merge)) PDF with what Fagus
@@ -744,6 +794,11 @@ Renders a document. `$document->render($engine)` calls this.
 Merges PDFs ([`Merge`](#merge)). `$merge->render($engine)` calls this. Throws an
 `EngineException` for a binary older than 1.2.0, which cannot merge, and for one older than 1.3.0
 when the merge keeps links or tags.
+
+### `sign(Sign $sign): Pdf`
+
+Signs a finished PDF ([`Sign`](#sign)). `$sign->render($engine)` calls this. Throws an
+`EngineException` for a binary older than 1.4.0, which cannot sign finished PDFs.
 
 ### `addFont(string $data): int`
 

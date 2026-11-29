@@ -29,6 +29,7 @@ Installation is described in [getting-started.md](getting-started.md).
 | `Fagus::html(string $html)` | A `PendingPdf` from HTML. |
 | `Fagus::xhtml(string $xml)` | A `PendingPdf` from XHTML, parsed as XML (see [php.md](php.md#fagus)). |
 | `Fagus::merge(iterable $pdfs = [])` | A `PendingMerge` of finished PDFs: PDF bytes, rendered `Pdf`s or `PendingPdf`s (see [Merge PDFs](#merge-pdfs)). |
+| `Fagus::sign(Pdf\|PendingPdf\|string $pdf, Signature $signature)` | A `PendingSign` of a finished PDF; `signFile()` and `signFromDisk()` read it from a file or a disk (see [Sign a finished PDF](#sign-a-finished-pdf)). |
 | `Fagus::engine()` | The application's `Fagus\Engine`, for `addFont()` and `version()`. |
 
 Every `PendingPdf` starts with the base directory, the root and the tagging of the
@@ -251,6 +252,45 @@ PDF keeps what each page shows, but not the links, form fields, signatures, tags
 (the invoice XML of Factur-X) or PDF/A of the PDFs ([pdf.md](pdf.md#merge-pdfs)): merge for
 printing and sending, and archive the PDFs themselves. A PDF that cannot be merged throws a
 `RenderException` that names its index; a binary older than 1.2.0 an `EngineException`.
+
+## Sign a finished PDF
+
+`Fagus::sign()` signs a PDF that is finished already, such as an invoice stored on a disk when it
+was issued, as it is: as an incremental update, so that the stored file stays byte for byte the
+start of the signed one ([pdf.md](pdf.md#sign-a-finished-pdf)). It takes PDF bytes, a rendered
+`Pdf` or a `PendingPdf`, which it renders now, and returns a `PendingSign`, which a controller
+can return as it returns a `PendingPdf`:
+
+```php
+use Fagus\Laravel\Facades\Fagus;
+use Fagus\Signature;
+
+// In a controller: the stored invoice, signed when it is downloaded.
+$signature = Signature::fromPkcs12(storage_path('app/private/signing.p12'), config('services.signing.password'))
+    ->reason('Rechnung')
+    ->visibleAt(1, 380, 760, 180, 50);
+
+return Fagus::signFromDisk("invoices/{$invoice->number}.pdf", $signature, 's3')
+    ->name("{$invoice->number}.pdf");   // shown in the browser; ->download() as a download
+```
+
+| Method | Does |
+|---|---|
+| `Fagus::sign(Pdf\|PendingPdf\|string $pdf, Signature $signature)` | A PDF to sign: PDF bytes, a rendered `Pdf`, or a `PendingPdf`, which is rendered now. |
+| `Fagus::signFile(string $path, Signature $signature)` | The PDF file at `$path`, read now. |
+| `Fagus::signFromDisk(string $path, Signature $signature, ?string $disk = null)` | The PDF file at `$path` on a filesystem disk, read now. Throws a `FagusException` if the disk has no such file. |
+| `password(?string $password)` | The user or the owner password of an encrypted PDF. |
+| `name(string $filename)` | The file name for `inline()`, `download()` and controllers. |
+| `inline(?string $filename = null): Response` | A response that shows the signed PDF in the browser. |
+| `download(?string $filename = null): Response` | A response that downloads the signed PDF. |
+| `toResponse($request): Response` | The same as `inline()`, so a controller can return it. |
+| `store(string $path, ?string $disk = null): Pdf` | Signs and stores the PDF on a disk. |
+| `save(string $path): Pdf` | Signs and writes the PDF to a file. |
+| `render(): Pdf`, `bytes(): string` | Signs and returns the `Pdf`, or its bytes. |
+| `sign(): Sign` | The underlying `Fagus\Sign`. |
+
+A PDF that cannot be signed throws a `RenderException` that says why; a binary older than 1.4.0
+an `EngineException`.
 
 ## Put a Blade partial in the header and footer
 
