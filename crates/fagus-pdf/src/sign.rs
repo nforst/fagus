@@ -511,7 +511,51 @@ const TIMESTAMP_ROOM: usize = 12 * 1024;
 /// Signs `pdf` as an incremental update. `time` is the time of signing unless the signature has
 /// its own. An encrypted PDF needs [`sign_encrypted`].
 pub fn sign(pdf: &[u8], signature: &Signature, time: Date) -> Result<Vec<u8>, PdfError> {
-    sign_inner(pdf, signature, time, None).map_err(PdfError::Sign)
+    sign_inner(pdf, signature, time, None, false).map_err(PdfError::Sign)
+}
+
+/// Signs `pdf`, a finished PDF made by Fagus or elsewhere, as an incremental update, so that it
+/// stays byte for byte the start of the signed PDF. `time` is the time of signing unless the
+/// signature has its own; an encrypted `pdf` needs one of the passwords of `encryption`.
+///
+/// Signing [`sign`] does not do for a PDF Fagus renders with the signature: a visible signature
+/// is placed in an area of a page ([`Signature::visible_at`]), as a new field; one in an element
+/// ([`Signature::visible_on`]) is refused, as there is no HTML to find the element in; and a PDF
+/// certified to allow no changes is refused rather than signed over. The PDF's size counts
+/// against the memory budget of the running work, and its time limit is checked between steps.
+pub fn sign_existing(
+    pdf: &[u8],
+    signature: &Signature,
+    time: Date,
+    encryption: Option<&Encryption>,
+) -> Result<Signed, PdfError> {
+    fagus_dom::budget::charge(fagus_dom::budget::Kind::Resources, pdf.len() as u64);
+    fagus_dom::budget::check_time_now();
+    if matches!(signature.placement, Some(Placement::Element(_))) {
+        return Err(PdfError::Sign(
+            "a signature can only show in an element of HTML Fagus renders: give an area of a page instead"
+                .to_owned(),
+        ));
+    }
+    let encryptor = match (update::encryption(pdf).map_err(PdfError::Sign)?, encryption) {
+        (Some(dictionary), Some(encryption)) => {
+            Some(Encryptor::unlocked(&dictionary, encryption).map_err(PdfError::Sign)?)
+        }
+        _ => None,
+    };
+    let pages = update::page_count(pdf, encryptor.as_ref()).map_err(PdfError::Sign)?;
+    let pdf = sign_inner(pdf, signature, time, encryption, true).map_err(PdfError::Sign)?;
+    Ok(Signed { pdf, pages })
+}
+
+/// A PDF signed by [`sign_existing`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Signed {
+    /// The signed PDF: the PDF given, with the signature appended as an incremental update.
+    pub pdf: Vec<u8>,
+    /// Its number of pages.
+    pub pages: usize,
 }
 
 /// Signs `pdf`, encrypted with AES-256 (as Fagus encrypts) and one of the passwords of
@@ -523,7 +567,7 @@ pub fn sign_encrypted(
     time: Date,
     encryption: &Encryption,
 ) -> Result<Vec<u8>, PdfError> {
-    sign_inner(pdf, signature, time, Some(encryption)).map_err(PdfError::Sign)
+    sign_inner(pdf, signature, time, Some(encryption), false).map_err(PdfError::Sign)
 }
 
 fn sign_inner(
@@ -531,6 +575,7 @@ fn sign_inner(
     signature: &Signature,
     time: Date,
     encryption: Option<&Encryption>,
+    existing: bool,
 ) -> Result<Vec<u8>, String> {
     let mut encryptor = match (update::encryption(pdf)?, encryption) {
         (None, _) => None,
@@ -564,7 +609,24 @@ fn sign_inner(
         kind: update::Kind::Signature,
         entries,
         certify: signature.certification.map(Certification::permissions),
-        in_field: signature.placement.is_some(),
+        in_field: !existing && signature.placement.is_some(),
+        area: match signature.placement {
+            Some(Placement::Area {
+                page,
+                x,
+                y,
+                width,
+                height,
+            }) if existing => Some(update::Area {
+                page,
+                x,
+                y,
+                width,
+                height,
+            }),
+            _ => None,
+        },
+        existing,
     };
     // By their DER, so that the room (and the file) does not depend on how they were given.
     let certificates: usize = chain
@@ -599,14 +661,19 @@ fn sign_inner(
             .signer
             .sign(&to_sign, algorithm)
             .map_err(|message| format!("the signer failed: {message}"))?;
+        if existing {
+            fagus_dom::budget::check_time_now();
+        }
         let value = checked(&chain[0], algorithm, &to_sign, value)?;
         let answer = match &signature.timestamper {
             None => None,
             Some(timestamper) => {
                 let digest = Sha256::digest(&value);
-                let answer = timestamper
-                    .timestamp(&digest)
-                    .map_err(|message| format!("the timestamp failed: {message}"))?;
+                let answer = timestamper.timestamp(&digest);
+                if existing {
+                    fagus_dom::budget::check_time_now();
+                }
+                let answer = answer.map_err(|message| format!("the timestamp failed: {message}"))?;
                 Some((answer, digest))
             }
         };
@@ -672,6 +739,8 @@ fn long_term(
             entries: String::new(),
             certify: None,
             in_field: false,
+            area: None,
+            existing: false,
         };
         let mut room = TIMESTAMP_ROOM;
         for _ in 0..2 {
@@ -945,6 +1014,133 @@ mod tests {
     }
 
     #[test]
+    fn signs_existing_pdfs_as_they_are() {
+        let pdf = sample(None);
+        let signed = sign_existing(&pdf, &pkcs12("rsa.p12"), TIME, None).expect("signed");
+        assert_eq!(signed.pages, 2);
+        let signed = signed.pdf;
+        assert!(signed.starts_with(&pdf), "the PDF is the start of the signed PDF");
+        verify(&signed);
+        let twice = sign_existing(&signed, &pkcs12("ecdsa.p12"), TIME, None)
+            .expect("signed again")
+            .pdf;
+        assert!(twice.starts_with(&signed));
+        verify(&twice);
+    }
+
+    #[test]
+    fn places_a_visible_signature_on_a_page_of_an_existing_pdf() {
+        let pdf = sample(None);
+        let signed = sign_existing(
+            &pdf,
+            &pkcs12("rsa.p12").visible_at(2, 10.0, 5.0, 40.0, 20.0),
+            TIME,
+            None,
+        )
+        .expect("signed")
+        .pdf;
+        verify(&signed);
+        let file = update::File::read(&signed).expect("readable");
+        let catalog = file
+            .dictionary(
+                update::reference(parse::entry(&file.trailer, "/Root").expect("root")).expect("reference"),
+            )
+            .expect("catalog");
+        let second = file.page(&catalog, 2).expect("second page");
+        let media = parse::entry(&second.dictionary, "/MediaBox")
+            .expect("media box")
+            .to_owned();
+        let top: f32 = media
+            .trim()
+            .trim_matches(['[', ']'])
+            .split_whitespace()
+            .nth(3)
+            .expect("top")
+            .parse()
+            .expect("number");
+        let annotations = parse::entry(&second.dictionary, "/Annots").expect("annotations");
+        let widget = update::reference(
+            &annotations
+                .trim()
+                .trim_matches(['[', ']'])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .rchunks(3)
+                .next()
+                .expect("widget")
+                .join(" "),
+        )
+        .expect("reference");
+        let widget = file.dictionary(widget).expect("widget");
+        let rect = format!(
+            "/Rect[10 {} 50 {}]",
+            crate::update::number(top - 25.0),
+            crate::update::number(top - 5.0)
+        );
+        assert!(widget.contains(&rect), "{widget} has {rect}");
+        assert!(widget.contains(&format!("/P {} 0 R", second.number)), "{widget}");
+
+        let error = sign_existing(
+            &pdf,
+            &pkcs12("rsa.p12").visible_at(3, 10.0, 5.0, 40.0, 20.0),
+            TIME,
+            None,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(error.contains("not on a page"), "{error}");
+        let error = sign_existing(
+            &pdf,
+            &pkcs12("rsa.p12").visible_at(1, 10.0, 5.0, 0.0, 20.0),
+            TIME,
+            None,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(error.contains("empty"), "{error}");
+    }
+
+    #[test]
+    fn refuses_to_place_a_signature_in_an_element_of_an_existing_pdf() {
+        let error = sign_existing(
+            &sample(None),
+            &pkcs12("rsa.p12").visible_on("signature"),
+            TIME,
+            None,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(error.contains("an area of a page instead"), "{error}");
+    }
+
+    #[test]
+    fn respects_a_certification_that_allows_no_changes() {
+        let pdf = sample(None);
+        let locked =
+            sign(&pdf, &pkcs12("rsa.p12").certify(Certification::NoChanges), TIME).expect("certified");
+        let error = sign_existing(&locked, &pkcs12("ecdsa.p12"), TIME, None)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("allow no changes"), "{error}");
+        let forms =
+            sign(&pdf, &pkcs12("rsa.p12").certify(Certification::FillForms), TIME).expect("certified");
+        verify(
+            &sign_existing(&forms, &pkcs12("ecdsa.p12"), TIME, None)
+                .expect("signed")
+                .pdf,
+        );
+        let error = sign_existing(
+            &forms,
+            &pkcs12("ecdsa.p12").certify(Certification::FillForms),
+            TIME,
+            None,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(error.contains("must be the first signature"), "{error}");
+    }
+
+    #[test]
     fn signs_files_with_cross_reference_tables() {
         // PDF/A-1b is PDF 1.4: a cross-reference table, no object streams.
         let pdf = sample(Some(Conformance::PdfA1b));
@@ -1182,6 +1378,19 @@ mod tests {
         crate::write(vec![page], &FontDb::new(), &metadata, &options)
             .expect("written")
             .pdf
+    }
+
+    #[test]
+    fn signs_existing_encrypted_pdfs_given_a_password() {
+        let pdf = encrypted_sample();
+        let error = sign_existing(&pdf, &pkcs12("rsa.p12"), TIME, None)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("password was not given"), "{error}");
+        let signed = sign_existing(&pdf, &pkcs12("rsa.p12"), TIME, Some(&encryption()))
+            .expect("signed")
+            .pdf;
+        assert!(signed.starts_with(&pdf));
     }
 
     #[test]

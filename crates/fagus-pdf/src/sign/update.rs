@@ -37,6 +37,24 @@ pub(crate) struct Fields {
     /// Whether to sign in the PDF's first empty signature field, a visible one, instead of a
     /// new invisible field.
     pub(crate) in_field: bool,
+    /// An area of a page for a new visible field, when the PDF has no field made for the
+    /// signature: the PDF was not rendered with it.
+    pub(crate) area: Option<Area>,
+    /// Whether the PDF was made elsewhere, so that a certification forbidding changes is
+    /// respected rather than signed over.
+    pub(crate) existing: bool,
+}
+
+/// An area of a page in points from its top left corner, as the page shows: rotated as it is
+/// rotated, and in points of 1/72 inch whatever its user unit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Area {
+    /// The page, from 1.
+    pub(crate) page: usize,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
 }
 
 /// The PDF with the update appended and room for the signature.
@@ -75,6 +93,21 @@ const RANGE_DIGITS: usize = 10;
 pub(crate) fn encryption(pdf: &[u8]) -> Result<Option<String>, String> {
     let file = File::read(pdf).ok_or("the PDF's cross-reference sections could not be read")?;
     file.encryption()
+}
+
+/// The number of pages of `pdf` (`/Count` of its page tree), read with the file key of an
+/// encrypted one.
+pub(crate) fn page_count(pdf: &[u8], encryptor: Option<&Encryptor>) -> Result<usize, String> {
+    let file = open(pdf, encryptor)?;
+    let root = reference(parse::entry(&file.trailer, "/Root").ok_or("the PDF has no catalog")?)
+        .ok_or("the PDF's catalog is not an indirect object")?;
+    let catalog = file.dictionary(root)?;
+    let pages = parse::entry(&catalog, "/Pages")
+        .and_then(reference)
+        .ok_or("the PDF has no pages")?;
+    parse::entry(&file.dictionary(pages)?, "/Count")
+        .and_then(|count| count.trim().parse().ok())
+        .ok_or_else(|| "the PDF's number of pages cannot be read".to_owned())
 }
 
 /// An update being made: the objects that change and the new ones, by number.
@@ -269,6 +302,9 @@ pub(crate) fn prepare(
     {
         return Err("the PDF is certified already".to_owned());
     }
+    if fields.existing && allows_no_changes(&file, &catalog)? {
+        return Err("the PDF is certified to allow no changes, so it cannot be signed again".to_owned());
+    }
 
     let mut new_field_array = None;
     if fields.in_field {
@@ -285,11 +321,20 @@ pub(crate) fn prepare(
             &mut encryptor,
         )?;
     } else {
-        // A new invisible field on the first page: a widget of no size, printed (as PDF/A
-        // requires of annotations) and locked, with an empty appearance (which PDF/A-1
-        // requires of every field).
-        let first_page = file.first_page(&catalog)?;
-        let page = file.dictionary(first_page)?;
+        // A new field: invisible on the first page, a widget of no size, or visible in an area
+        // of a page. Either is printed (as PDF/A requires of annotations) and locked, with an
+        // empty appearance (which PDF/A-1 requires of every field).
+        let (first_page, page, rect) = match fields.area {
+            None => {
+                let number = file.first_page(&catalog)?;
+                (number, file.dictionary(number)?, [0.0; 4])
+            }
+            Some(area) => {
+                let page = file.page(&catalog, area.page)?;
+                let rect = page.rect(area)?;
+                (page.number, page.dictionary, rect)
+            }
+        };
         let widget = revision.reserve();
         let widget_reference = format!("{widget} 0 R");
         match parse::entry(&page, "/Annots").map(str::trim) {
@@ -327,20 +372,23 @@ pub(crate) fn prepare(
         let appearance =
             (fields.kind == Kind::Signature || pdf.starts_with(b"%PDF-1.4") || pdf.starts_with(b"%PDF-1.3"))
                 .then(|| revision.reserve());
+        let [left, bottom, right, top] = rect.map(crate::update::number);
         revision.set(
             widget,
             &format!(
                 "<</Type/Annot/Subtype/Widget/FT/Sig/T(Signature{name})/V {signature_reference}\
-                     /F 132/Rect[0 0 0 0]/P {first_page} 0 R{}>>",
+                     /F 132/Rect[{left} {bottom} {right} {top}]/P {first_page} 0 R{}>>",
                 appearance.map_or_else(String::new, |appearance| format!("/AP<</N {appearance} 0 R>>"))
             ),
             true,
             &mut encryptor,
         )?;
         if let Some(appearance) = appearance {
+            let width = crate::update::number(rect[2] - rect[0]);
+            let height = crate::update::number(rect[3] - rect[1]);
             revision.set_stream(
                 appearance,
-                "<</Type/XObject/Subtype/Form/BBox[0 0 0 0]/Resources<<>>>>",
+                &format!("<</Type/XObject/Subtype/Form/BBox[0 0 {width} {height}]/Resources<<>>>>"),
                 b"",
                 &mut encryptor,
             )?;
@@ -531,6 +579,84 @@ impl std::fmt::Write for TextOut<'_> {
         self.0.extend_from_slice(text.as_bytes());
         Ok(())
     }
+}
+
+/// Whether the PDF is certified (`/Perms /DocMDP`) to allow no changes at all (`/P 1`).
+fn allows_no_changes(file: &File<'_>, catalog: &str) -> Result<bool, String> {
+    let unreadable = || "the certification of the PDF cannot be read".to_owned();
+    let Some(perms) = parse::entry(catalog, "/Perms").map(str::trim) else {
+        return Ok(false);
+    };
+    let perms = if perms.starts_with("<<") {
+        perms.to_owned()
+    } else {
+        file.dictionary(reference(perms).ok_or_else(unreadable)?)?
+    };
+    let Some(certification) = parse::entry(&perms, "/DocMDP").map(str::trim) else {
+        return Ok(false);
+    };
+    let signature = file.dictionary(reference(certification).ok_or_else(unreadable)?)?;
+    let Some(references) = parse::entry(&signature, "/Reference") else {
+        return Ok(false);
+    };
+    let Some(at) = references.find("/TransformParams") else {
+        return Ok(false);
+    };
+    let parameters = references[at + "/TransformParams".len()..].trim_start();
+    let parameters = if parameters.starts_with("<<") {
+        parameters.to_owned()
+    } else {
+        let mut parts = parameters.split_whitespace();
+        let target = [parts.next(), parts.next(), parts.next()]
+            .map(Option::unwrap_or_default)
+            .join(" ");
+        file.dictionary(reference(target.trim_end_matches([']', '>'])).ok_or_else(unreadable)?)?
+    };
+    // Without `/P`, a certification allows filling forms and signing (2).
+    Ok(parse::entry(&parameters, "/P").is_some_and(|permissions| permissions.trim() == "1"))
+}
+
+/// A page of the PDF, with what it inherits from the page tree.
+pub(crate) struct Page {
+    pub(crate) number: u32,
+    pub(crate) dictionary: String,
+    /// The box the page shows (`/CropBox`, else `/MediaBox`), in its user space.
+    shown: [f32; 4],
+    /// `/Rotate`, in quarter turns clockwise.
+    quarter_turns: u8,
+    /// `/UserUnit`: the size of a unit of its user space, in points.
+    user_unit: f32,
+}
+
+impl Page {
+    /// The rectangle of `area` in the page's user space, as `/Rect` takes it.
+    pub(crate) fn rect(&self, area: Area) -> Result<[f32; 4], String> {
+        if !(area.width > 0.0 && area.height > 0.0 && area.x.is_finite() && area.y.is_finite()) {
+            return Err("the area of the signature is empty".to_owned());
+        }
+        let unit = |points: f32| points / self.user_unit;
+        let (x, y, width, height) = (unit(area.x), unit(area.y), unit(area.width), unit(area.height));
+        let [left, bottom, right, top] = self.shown;
+        // From the top left corner of the page as it shows, along its rotation.
+        Ok(match self.quarter_turns {
+            1 => [left + y, bottom + x, left + y + height, bottom + x + width],
+            2 => [right - x - width, bottom + y, right - x, bottom + y + height],
+            3 => [right - y - height, top - x - width, right - y, top - x],
+            _ => [left + x, top - y - height, left + x + width, top - y],
+        })
+    }
+}
+
+/// The numbers of a rectangle (`[a b c d]`), normalized to left, bottom, right, top.
+fn rectangle(value: &str) -> Option<[f32; 4]> {
+    let inner = value.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let numbers: Vec<f32> = inner
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let [a, b, c, d] = <[f32; 4]>::try_from(numbers).ok()?;
+    Some([a.min(c), b.min(d), a.max(c), b.max(d)])
 }
 
 /// The number of `N 0 R`.
@@ -757,6 +883,92 @@ impl<'a> File<'a> {
         }
     }
 
+    /// Page `index` (from 1), through the page tree, with the boxes and rotation it inherits.
+    pub(crate) fn page(&self, catalog: &str, index: usize) -> Result<Page, String> {
+        let unreadable = || "the page tree cannot be read".to_owned();
+        let mut node = parse::entry(catalog, "/Pages")
+            .and_then(reference)
+            .ok_or("the PDF has no pages")?;
+        let mut remaining = index
+            .checked_sub(1)
+            .ok_or("the area of the signature is not on a page")?;
+        let (mut media, mut crop, mut rotate) = (None, None, None);
+        for _ in 0..64 {
+            let dictionary = self.dictionary(node)?;
+            let value = |key: &str| -> Result<Option<String>, String> {
+                match parse::entry(&dictionary, key).map(str::trim) {
+                    None => Ok(None),
+                    Some(value) => match reference(value) {
+                        Some(number) => self.body(number).map(Some),
+                        None => Ok(Some(value.to_owned())),
+                    },
+                }
+            };
+            media = value("/MediaBox")?.or(media);
+            crop = value("/CropBox")?.or(crop);
+            rotate = value("/Rotate")?.or(rotate);
+            if parse::entry(&dictionary, "/Type").is_some_and(|kind| kind.trim() == "/Page") {
+                if remaining > 0 {
+                    break;
+                }
+                let shown = crop
+                    .as_deref()
+                    .and_then(rectangle)
+                    .or_else(|| media.as_deref().and_then(rectangle))
+                    .ok_or("the page has no media box")?;
+                let turns = rotate
+                    .as_deref()
+                    .and_then(|rotate| rotate.trim().parse::<i64>().ok())
+                    .unwrap_or(0)
+                    .rem_euclid(360)
+                    / 90;
+                let user_unit = parse::entry(&dictionary, "/UserUnit")
+                    .and_then(|unit| unit.trim().parse::<f32>().ok())
+                    .filter(|unit| *unit > 0.0)
+                    .unwrap_or(1.0);
+                return Ok(Page {
+                    number: node,
+                    dictionary,
+                    shown,
+                    quarter_turns: u8::try_from(turns).unwrap_or(0),
+                    user_unit,
+                });
+            }
+            let kids = parse::entry(&dictionary, "/Kids").ok_or("a page tree node has no kids")?;
+            let tokens: Vec<&str> = kids
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split_whitespace()
+                .collect();
+            let mut next = None;
+            for kid in tokens.chunks(3) {
+                let kid = reference(&kid.join(" ")).ok_or_else(unreadable)?;
+                let kid_dictionary = self.dictionary(kid)?;
+                let count =
+                    if parse::entry(&kid_dictionary, "/Type").is_some_and(|kind| kind.trim() == "/Pages") {
+                        parse::entry(&kid_dictionary, "/Count")
+                            .and_then(|count| count.trim().parse::<usize>().ok())
+                            .ok_or_else(unreadable)?
+                    } else {
+                        1
+                    };
+                if remaining < count {
+                    next = Some(kid);
+                    break;
+                }
+                remaining -= count;
+            }
+            match next {
+                Some(kid) => node = kid,
+                None => break,
+            }
+        }
+        Err(format!(
+            "the area of the signature is not on a page of the PDF (page {index})"
+        ))
+    }
+
     /// The number of the first page, through the page tree.
     pub(crate) fn first_page(&self, catalog: &str) -> Result<u32, String> {
         let mut node = parse::entry(catalog, "/Pages")
@@ -922,6 +1134,45 @@ fn numbers(text: &str) -> Option<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Area, Page};
+
+    fn page(quarter_turns: u8, user_unit: f32) -> Page {
+        Page {
+            number: 1,
+            dictionary: String::new(),
+            shown: [0.0, 0.0, 200.0, 100.0],
+            quarter_turns,
+            user_unit,
+        }
+    }
+
+    const AREA: Area = Area {
+        page: 1,
+        x: 10.0,
+        y: 5.0,
+        width: 40.0,
+        height: 20.0,
+    };
+
+    #[test]
+    fn places_areas_from_the_top_left_corner_as_the_page_shows() {
+        assert_eq!(page(0, 1.0).rect(AREA).expect("rect"), [10.0, 75.0, 50.0, 95.0]);
+        // Turned a quarter clockwise, the left edge of its user space is its top.
+        assert_eq!(page(1, 1.0).rect(AREA).expect("rect"), [5.0, 10.0, 25.0, 50.0]);
+        assert_eq!(page(2, 1.0).rect(AREA).expect("rect"), [150.0, 5.0, 190.0, 25.0]);
+        assert_eq!(page(3, 1.0).rect(AREA).expect("rect"), [175.0, 50.0, 195.0, 90.0]);
+        // Units of two points: the area takes half as many.
+        assert_eq!(page(0, 2.0).rect(AREA).expect("rect"), [5.0, 87.5, 25.0, 97.5]);
+        assert!(
+            page(0, 1.0)
+                .rect(Area {
+                    height: f32::NAN,
+                    ..AREA
+                })
+                .is_err()
+        );
+    }
+
     use super::*;
 
     #[test]
