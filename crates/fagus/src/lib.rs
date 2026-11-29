@@ -22,6 +22,7 @@ mod missing_glyphs;
 mod palette_values;
 mod resources;
 mod sheets;
+mod sign;
 mod structure;
 mod svg_document;
 mod svg_geometry;
@@ -57,6 +58,7 @@ pub use layout_info::{Layout, LayoutBox, LayoutElement, LayoutPage, LayoutRow, R
 pub use limits::Limits;
 pub use merge::{Merge, merge};
 pub use resources::{BATCH, ResourceLoader};
+pub use sign::{Sign, sign};
 
 /// An error while rendering.
 #[derive(Debug, thiserror::Error)]
