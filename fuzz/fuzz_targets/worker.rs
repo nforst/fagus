@@ -22,6 +22,8 @@ mod layout_json;
 mod memory;
 #[path = "../../crates/fagus-cli/src/merge.rs"]
 mod merge;
+#[path = "../../crates/fagus-cli/src/sign.rs"]
+mod sign;
 #[path = "../../crates/fagus-cli/src/request.rs"]
 mod request;
 #[path = "../../crates/fagus-cli/src/worker.rs"]

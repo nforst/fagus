@@ -7,6 +7,7 @@ mod merge;
 mod merge_command;
 mod request;
 mod sandbox;
+mod sign;
 mod worker;
 
 use std::io::Write as _;

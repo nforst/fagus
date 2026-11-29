@@ -17,6 +17,7 @@ const MAX_FRAME: usize = 1 << 30;
 const HELLO: u8 = b'H';
 const RENDER: u8 = b'R';
 const MERGE: u8 = b'M';
+const SIGN_PDF: u8 = b'G';
 const ASK: u8 = b'?';
 const RESOURCE: u8 = b'r';
 const ASK_MANY: u8 = b'Q';
@@ -255,6 +256,18 @@ where
             }
             MERGE => {
                 let answer = crate::merge::answer(frame.header, frame.blobs, engine.limits());
+                let mut channel = lock(&channel)?;
+                match answer {
+                    Answer::Pdf { header, pdf } => channel.write(PDF, with_memory(header), &[&pdf])?,
+                    Answer::Error { header } => channel.write(ERROR, with_memory(header), &[])?,
+                }
+                drop(channel);
+                if trims {
+                    crate::memory::trim();
+                }
+            }
+            SIGN_PDF => {
+                let answer = crate::sign::answer(frame.header, frame.blobs, engine.limits(), Some(&caller));
                 let mut channel = lock(&channel)?;
                 match answer {
                     Answer::Pdf { header, pdf } => channel.write(PDF, with_memory(header), &[&pdf])?,
@@ -546,6 +559,85 @@ mod tests {
         assert_eq!(frames[2].header["id"], 2);
         assert_eq!(frames[2].header["diagnostics"][0]["code"], "limit.time");
         assert_eq!(frames[3].header["id"], 3);
+    }
+
+    #[test]
+    fn signs_finished_pdfs_and_asks_the_caller_what_the_signature_needs() {
+        // A PDF to sign, rendered first by the same worker.
+        let input = frame(
+            RENDER,
+            &json!({ "id": 1, "html": 0, "created": "2026-11-02T12:00:00Z" }),
+            &[b"<p>Rechnung</p>"],
+        );
+        let output = Shared::default();
+        serve(engine(), io::Cursor::new(input), output.clone()).expect("served");
+        let pdf = frames(&output.0.lock().expect("lock"))[1].blobs[0].clone();
+        let signing = |name: &str| {
+            std::fs::read(format!(
+                "{}/../../tests/signing/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("fixture")
+        };
+        let (p12, certificate) = (signing("rsa.p12"), signing("rsa.pem"));
+        let with_key = json!({ "pkcs12": 1, "password": "fagus-test-only", "reason": "Rechnung" });
+
+        let mut input = frame(
+            SIGN_PDF,
+            &json!({ "id": 2, "pdf": 0, "signature": with_key }),
+            &[&pdf, &p12],
+        );
+        // A signer of the caller's own, which refuses.
+        input.extend(frame(
+            SIGN_PDF,
+            &json!({ "id": 3, "pdf": 0, "signature": { "certificates": [1] } }),
+            &[&pdf, &certificate],
+        ));
+        input.extend(frame(SIGNED, &json!({ "error": "no key" }), &[]));
+        let mut in_element = with_key.clone();
+        in_element["element"] = json!("signature");
+        for (header, blobs) in [
+            (
+                json!({ "id": 4, "pdf": 0, "signature": in_element }),
+                vec![&pdf[..], &p12[..]],
+            ),
+            (
+                json!({ "id": 5, "pdf": 0, "signature": with_key }),
+                vec![&b"kein PDF"[..], &p12[..]],
+            ),
+            (
+                json!({ "id": 6, "pdf": 3, "signature": with_key }),
+                vec![&pdf[..], &p12[..]],
+            ),
+            (json!({ "id": 7, "pdf": 0 }), vec![&pdf[..], &p12[..]]),
+        ] {
+            input.extend(frame(SIGN_PDF, &header, &blobs));
+        }
+        let output = Shared::default();
+        serve(engine(), io::Cursor::new(input), output.clone()).expect("served");
+        let answers = frames(&output.0.lock().expect("lock"));
+
+        assert_eq!(answers[1].kind, PDF, "{:?}", answers[1].header);
+        assert_eq!(answers[1].header["id"], 2);
+        assert_eq!(answers[1].header["signed"], true);
+        assert_eq!(answers[1].header["pages"], 1);
+        assert!(
+            answers[1].blobs[0].starts_with(&pdf),
+            "the PDF is the start of the signed one"
+        );
+        assert_eq!(answers[2].kind, SIGN);
+        assert_eq!(answers[2].header["id"], 3);
+        let refused = |index: usize, id: u64, text: &str| {
+            assert_eq!(answers[index].kind, ERROR, "{:?}", answers[index].header);
+            assert_eq!(answers[index].header["id"], id);
+            let message = answers[index].header["message"].as_str().expect("message");
+            assert!(message.contains(text), "{message}");
+        };
+        refused(3, 3, "no key");
+        refused(4, 4, "`area`");
+        refused(5, 5, "cross-reference");
+        refused(6, 6, "data block 3 is missing");
+        refused(7, 7, "invalid request");
     }
 
     #[test]
