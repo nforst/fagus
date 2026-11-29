@@ -116,6 +116,14 @@ final class EngineException extends FagusException
         return new self("{$which} cannot keep the {$what} of merged PDFs, which needs version ".Engine::MERGE_KEEP_SINCE.' or later. '.self::installHint());
     }
 
+    public static function cannotSign(?string $binary, ?string $version): self
+    {
+        $which = $binary === null ? 'The fagus binary' : "The fagus binary `{$binary}`";
+        $which .= $version === null || $version === '' ? '' : " (version {$version})";
+
+        return new self("{$which} cannot sign finished PDFs, which needs version ".Engine::SIGN_SINCE.' or later. '.self::installHint());
+    }
+
     public static function unexpected(string $kind): self
     {
         return new self("The fagus worker sent an unexpected message `{$kind}`.");

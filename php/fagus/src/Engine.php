@@ -27,6 +27,9 @@ final class Engine
     /** The first release of the binary that keeps the links and tags of merged PDFs. */
     public const MERGE_KEEP_SINCE = '1.3.0';
 
+    /** The first release of the binary that signs finished PDFs ({@see self::sign()}). */
+    public const SIGN_SINCE = '1.4.0';
+
     /** Seconds a worker gets to end after its input is closed, before it is terminated. */
     private const GRACE = 2.0;
 
@@ -266,6 +269,78 @@ final class Engine
         $this->stop();
 
         throw $exception;
+    }
+
+    /**
+     * Signs a finished PDF, in the worker as documents render, answering what the signature asks
+     * (a signer of its own, a timestamp, revocation data) as a render does.
+     *
+     * @throws EngineException when the binary is older than signing finished PDFs
+     * @throws RenderException when the PDF cannot be signed (it cannot be read, needs a password,
+     *                         or is certified to allow no changes), or the signing exceeds its
+     *                         limits
+     */
+    public function sign(Sign $sign): Pdf
+    {
+        $channel = $this->start();
+        // A binary older than signing answers the request as a message it does not know; the
+        // binary of this package's release signs, also before its version says 1.4.0.
+        if (version_compare((string) $this->version, self::SIGN_SINCE, '<') && $this->version !== Release::VERSION) {
+            throw EngineException::cannotSign($this->located, $this->version);
+        }
+        [$header, $blobs] = $sign->request(++$this->requests);
+        $header += $this->limits();
+        $signature = $sign->signature();
+        try {
+            $channel->write('G', $header, $blobs);
+            while (true) {
+                [$kind, $reply, $data] = $channel->read();
+                switch ($kind) {
+                    case 'S':
+                        $channel->write('s', [], [$signature->signDigest($data[0] ?? '', (string) ($reply['algorithm'] ?? ''))]);
+                        break;
+                    case 'T':
+                        $channel->write('t', [], [$signature->timestampDigest($data[0] ?? '')]);
+                        break;
+                    case 'V':
+                        $channel->write('v', [], $signature->revocationData($reply, $data));
+                        break;
+                    case 'P':
+                        // Never hand out a PDF as signed that is not.
+                        if (($reply['signed'] ?? false) !== true) {
+                            throw EngineException::withoutSignature();
+                        }
+                        $this->rendered($reply);
+
+                        return Pdf::fromReply($reply, $data[0] ?? '');
+                    case 'E':
+                        // A worker that does not know the request answers without its `id`, and
+                        // goes on.
+                        if (! isset($reply['id'])) {
+                            break 2;
+                        }
+                        $this->rendered($reply);
+
+                        throw new RenderException(
+                            (string) ($reply['message'] ?? 'The PDF could not be signed.'),
+                            array_values(array_map(Diagnostic::fromArray(...), $reply['diagnostics'] ?? [])),
+                        );
+                    default:
+                        throw EngineException::unexpected($kind);
+                }
+            }
+        } catch (RenderException $exception) {
+            throw $exception;
+        } catch (Throwable $exception) {
+            // The worker may still be signing or wait for an answer: it is stopped, and the next
+            // request starts a new one.
+            $exception = $exception instanceof EngineException ? $this->withOutput($exception) : $exception;
+            $this->stop();
+
+            throw $exception;
+        }
+
+        throw EngineException::cannotSign($this->located, $this->version);
     }
 
     /**

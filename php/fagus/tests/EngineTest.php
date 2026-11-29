@@ -260,6 +260,38 @@ final class EngineTest extends TestCase
         }
     }
 
+    #[Test]
+    public function it_refuses_to_sign_with_a_binary_older_than_signing(): void
+    {
+        // Known by its version: nothing is sent.
+        $binary = $this->fake(version: '1.2.1');
+        $signature = Signature::withSigner(['certificate'], static fn (): string => 'signature');
+        try {
+            Fagus::sign('%PDF-', $signature)->render(new Engine($binary, onWarning: static function (string $warning): void {}));
+            $this->fail('An older binary was asked to sign.');
+        } catch (EngineException $exception) {
+            $this->assertSame(
+                "The fagus binary `{$binary}` (version 1.2.1) cannot sign finished PDFs, which needs version 1.4.0 or later. "
+                ."Install the binary of the package's release with `vendor/bin/fagus-install` (in Laravel: `php artisan fagus:install`), "
+                .'or point FAGUS_BINARY at the binary of version '.Release::VERSION.'.',
+                $exception->getMessage(),
+            );
+        }
+
+        // A binary that claims the package's release but does not know the request answers it
+        // as a message it does not know; the worker goes on.
+        $engine = new Engine($binary = $this->fake());
+        $before = FakeWorker::parse(Document::html('<p>x</p>')->render($engine)->bytes());
+        try {
+            Fagus::sign('%PDF-', $signature)->render($engine);
+            $this->fail('The answer of an older binary was taken.');
+        } catch (EngineException $exception) {
+            $this->assertStringStartsWith("The fagus binary `{$binary}` (version ".Release::VERSION.') cannot sign finished PDFs', $exception->getMessage());
+        }
+        $after = FakeWorker::parse(Document::html('<p>x</p>')->render($engine)->bytes());
+        $this->assertSame([$before[0], 2], $after);
+    }
+
     /**
      * Renders `$count` documents and returns the process and the number of each in its process.
      *
