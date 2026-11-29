@@ -13,6 +13,7 @@ use Fagus\Laravel\Facades\Fagus;
 use Fagus\Laravel\PdfFactory;
 use Fagus\Laravel\PendingMerge;
 use Fagus\Laravel\PendingPdf;
+use Fagus\Laravel\PendingSign;
 use Fagus\PageLayout;
 use Fagus\PageMode;
 use Fagus\Permission;
@@ -83,6 +84,35 @@ final class FagusTest extends TestCase
 
         Storage::disk('local')->assertExists('rechnungen/re-3.pdf');
         $this->assertSame($pdf->bytes(), Storage::disk('local')->get('rechnungen/re-3.pdf'));
+    }
+
+    #[Test]
+    public function it_signs_pdfs_stored_earlier(): void
+    {
+        Storage::fake('local');
+        $stored = Fagus::view('invoice', ['number' => 'RE-5', 'lines' => ['Beratung']])->store('rechnung.pdf')->bytes();
+        $signature = Signature::fromPkcs12(__DIR__.'/../../../tests/signing/rsa.p12', 'fagus-test-only')->reason('Rechnung');
+
+        $sign = Fagus::signFromDisk('rechnung.pdf', $signature)->name('rechnung-signiert.pdf');
+        $pdf = $sign->store('rechnung-signiert.pdf');
+        $this->assertStringStartsWith($stored, $pdf->bytes());
+        $this->assertSame($pdf->bytes(), Storage::disk('local')->get('rechnung-signiert.pdf'));
+        // A pending PDF is rendered, then signed.
+        $this->assertSame(1, preg_match_all('/\/ByteRange\[/', Fagus::sign(Fagus::html('<p>Gutschrift</p>'), $signature)->bytes()));
+
+        $download = $sign->download();
+        $this->assertSame('application/pdf', $download->headers->get('Content-Type'));
+        $this->assertSame('attachment; filename=rechnung-signiert.pdf', $download->headers->get('Content-Disposition'));
+        $this->assertStringStartsWith($stored, (string) $download->getContent());
+
+        Route::get('/rechnung', fn (): PendingSign => $sign);
+        $response = $this->get('/rechnung');
+        $response->assertOk();
+        $response->assertHeader('Content-Disposition', 'inline; filename=rechnung-signiert.pdf');
+
+        $this->expectException(FagusException::class);
+        $this->expectExceptionMessage('The PDF file `fehlt.pdf` could not be read from the disk.');
+        Fagus::signFromDisk('fehlt.pdf', $signature);
     }
 
     #[Test]

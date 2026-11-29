@@ -6,9 +6,13 @@ namespace Fagus\Laravel;
 
 use Fagus\Document;
 use Fagus\Engine;
+use Fagus\Exception\FagusException;
 use Fagus\Merge;
 use Fagus\Pdf;
+use Fagus\Sign;
+use Fagus\Signature;
 use Illuminate\Contracts\View\Factory as ViewFactory;
+use Illuminate\Support\Facades\Storage;
 
 /**
  * Starts PDFs from HTML, XHTML or Blade views, with the base directory of the configuration.
@@ -60,6 +64,36 @@ final readonly class PdfFactory
         }
 
         return $merge;
+    }
+
+    /**
+     * A finished PDF to sign with `$signature`: a PDF file as a string, a rendered {@see Pdf}, or
+     * a {@see PendingPdf}, which is rendered now.
+     */
+    public function sign(Pdf|PendingPdf|string $pdf, Signature $signature): PendingSign
+    {
+        return new PendingSign($this->engine, Sign::of($pdf instanceof PendingPdf ? $pdf->render() : $pdf, $signature));
+    }
+
+    /**
+     * The PDF file at `$path`, read now, to sign with `$signature`.
+     */
+    public function signFile(string $path, Signature $signature): PendingSign
+    {
+        return new PendingSign($this->engine, Sign::file($path, $signature));
+    }
+
+    /**
+     * The PDF file at `$path` on a filesystem disk, read now, to sign with `$signature`.
+     *
+     * @throws FagusException when the disk has no such file
+     */
+    public function signFromDisk(string $path, Signature $signature, ?string $disk = null): PendingSign
+    {
+        $data = Storage::disk($disk)->get($path)
+            ?? throw new FagusException("The PDF file `{$path}` could not be read from the disk.");
+
+        return new PendingSign($this->engine, Sign::of($data, $signature));
     }
 
     public function engine(): Engine
