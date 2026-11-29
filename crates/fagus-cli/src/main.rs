@@ -155,6 +155,31 @@ enum Command {
         #[command(flatten)]
         confinement: Confinement,
     },
+    /// Signs a finished PDF file, made by Fagus or by another program, as an incremental update:
+    /// the file stays byte for byte the start of the signed one (docs/pdf.md#sign-a-finished-pdf).
+    Sign {
+        /// The PDF file to sign.
+        input: PathBuf,
+        /// The signed PDF file to write.
+        #[arg(short, long)]
+        output: PathBuf,
+        #[command(flatten)]
+        sign: Sign,
+        /// The user or the owner password of an encrypted PDF [default: the environment variable
+        /// `FAGUS_PDF_PASSWORD`].
+        #[arg(long)]
+        password: Option<String>,
+        /// Read the password of an encrypted PDF from this file (its first line).
+        #[arg(long, value_name = "FILE", conflicts_with = "password")]
+        password_file: Option<PathBuf>,
+        /// The time of signing, e.g. `2026-11-13T12:00:00Z` (default: now).
+        #[arg(long)]
+        time: Option<String>,
+        #[command(flatten)]
+        limits: LimitArgs,
+        #[command(flatten)]
+        confinement: Confinement,
+    },
     /// Renders documents for another program over standard input and output (docs/protocol.md).
     Worker {
         /// Directories with font files (repeatable).
@@ -463,6 +488,7 @@ impl Output {
 
 /// Options of the digital signature.
 #[derive(clap::Args)]
+#[group(id = "signature")]
 #[allow(
     clippy::struct_field_names,
     reason = "the fields are named like their options"
@@ -865,6 +891,71 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Sign {
+            input,
+            output,
+            sign,
+            password,
+            password_file,
+            time,
+            limits,
+            confinement,
+        } => {
+            confinement.limit()?;
+            if sign.sign_element.is_some() {
+                bail!("--sign-element needs the HTML of the document: fagus sign signs a finished PDF");
+            }
+            let Some(signature) = sign.signature()? else {
+                bail!("fagus sign needs --sign-p12");
+            };
+            let password = match password_file {
+                Some(path) => Some(
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                None => password.or_else(|| std::env::var("FAGUS_PDF_PASSWORD").ok()),
+            }
+            .filter(|password| !password.is_empty());
+            let data = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let mut signing = fagus::Sign::new(data, signature).limits(limits.limits());
+            if let Some(password) = password {
+                // Either password opens the PDF: it is tried as each.
+                signing = signing.encryption(
+                    fagus::Encryption::new()
+                        .user_password(password.clone())
+                        .owner_password(password),
+                );
+            }
+            if let Some(time) = time {
+                let Some(date) = request::date(&time) else {
+                    bail!(
+                        "invalid date `{time}`, expected e.g. 2026-11-13T12:00:00Z or 2026-11-13T14:00:00+02:00"
+                    );
+                };
+                signing = signing.time(date);
+            }
+            // Opened before the sandbox, which does not let the process create files; the PDF
+            // file is read already, so it reads none.
+            let path = output;
+            let output = Output::open(&path).with_context(|| format!("writing {}", path.display()))?;
+            confinement.enter(&sandbox::Policy {
+                read: Some(Vec::new()),
+                remove: output.directory().into_iter().collect(),
+            });
+            match signing.write() {
+                Ok(signed) => output
+                    .write(&signed.pdf)
+                    .with_context(|| format!("writing {}", path.display())),
+                Err(error) => {
+                    output.discard();
+                    Err(anyhow::Error::from(error).context(format!("signing {}", input.display())))
+                }
+            }
+        }
         Command::Worker {
             font_dirs,
             system_fonts,
@@ -1132,6 +1223,58 @@ mod tests {
             serde_json::json!([box_of(1, 30.0, 22.5)])
         );
         assert!(json["elements"][1].get("rows").is_none());
+    }
+
+    #[test]
+    fn takes_the_options_of_signing_a_finished_pdf() {
+        let cli = Cli::try_parse_from([
+            "fagus",
+            "sign",
+            "invoice.pdf",
+            "-o",
+            "signed.pdf",
+            "--sign-p12",
+            "signing.p12",
+            "--sign-reason",
+            "Rechnung",
+            "--password-file",
+            "password.txt",
+            "--time",
+            "2026-11-29T12:00:00Z",
+        ])
+        .expect("parsed");
+        let Command::Sign {
+            input,
+            output,
+            sign,
+            password_file,
+            time,
+            ..
+        } = cli.command
+        else {
+            panic!("not sign");
+        };
+        assert_eq!(input, Path::new("invoice.pdf"));
+        assert_eq!(output, Path::new("signed.pdf"));
+        assert_eq!(sign.sign_p12.as_deref(), Some(Path::new("signing.p12")));
+        assert_eq!(sign.sign_reason.as_deref(), Some("Rechnung"));
+        assert_eq!(password_file.as_deref(), Some(Path::new("password.txt")));
+        assert_eq!(time.as_deref(), Some("2026-11-29T12:00:00Z"));
+        // One password, from the option or a file.
+        assert!(
+            Cli::try_parse_from([
+                "fagus",
+                "sign",
+                "a.pdf",
+                "-o",
+                "b.pdf",
+                "--password",
+                "x",
+                "--password-file",
+                "x.txt",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
