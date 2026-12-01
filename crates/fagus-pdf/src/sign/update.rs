@@ -272,29 +272,17 @@ pub(crate) fn prepare(
 
     // The form of the catalog, which gets one if it has none, and its fields.
     let mut catalog_entries: Vec<(&str, String)> = Vec::new();
-    let (form_number, form) = match parse::entry(&catalog, "/AcroForm").map(str::trim) {
-        None => (None, "<<>>".to_owned()),
-        Some(form) if form.starts_with("<<") => (None, form.to_owned()),
-        Some(form) => {
-            let number = reference(form).ok_or("the PDF's form cannot be read")?;
-            (Some(number), file.dictionary(number)?)
-        }
-    };
-    let (fields_number, field_array) = match parse::entry(&form, "/Fields").map(str::trim) {
-        None => (None, "[]".to_owned()),
-        Some(array) if array.starts_with('[') => (None, array.to_owned()),
-        Some(array) => {
-            let number = reference(array).ok_or("the form's fields cannot be read")?;
-            (Some(number), file.body(number)?.trim().to_owned())
-        }
-    };
-    let existing = file.fields(&field_array);
+    let Form {
+        number: form_number,
+        dictionary: form,
+        fields_number,
+        fields: field_array,
+    } = file.form(&catalog)?;
+    let existing = file.fields(&field_array)?;
     if fields.certify.is_some() && existing.iter().any(|field| field.signed) {
         return Err("a certification signature must be the first signature of the PDF".to_owned());
     }
-    if fields.certify.is_some()
-        && parse::entry(&catalog, "/Perms").is_some_and(|perms| perms.contains("/DocMDP"))
-    {
+    if fields.certify.is_some() && file.certification(&catalog)?.is_some() {
         return Err("the PDF is certified already".to_owned());
     }
     if fields.existing && allows_no_changes(file, &catalog)? {
@@ -356,10 +344,14 @@ pub(crate) fn prepare(
                 )?;
             }
         }
-        let name = (1..=u32::try_from(existing.len())
-            .unwrap_or(u32::MAX)
-            .saturating_add(1))
-            .find(|n| !existing.iter().any(|field| field.name == format!("Signature{n}")))
+        // A name no field at the top of the form has.
+        let names: Vec<&str> = existing
+            .iter()
+            .filter(|field| field.top)
+            .map(|field| field.name.as_str())
+            .collect();
+        let name = (1..=u32::try_from(names.len()).unwrap_or(u32::MAX).saturating_add(1))
+            .find(|n| !names.contains(&format!("Signature{n}").as_str()))
             .unwrap_or(1);
         // A document timestamp's field has no appearance where none is needed (PDF/A-2 and
         // later exempt annotations of no size): validators take a new appearance after a
@@ -660,6 +652,24 @@ pub(crate) fn reference(value: &str) -> Option<u32> {
     (parts.next()? == "0" && parts.next()? == "R" && parts.next().is_none()).then_some(number)
 }
 
+/// The numbers of the references of an array (`[1 0 R 2 0 R]`), without its nulls; `None` if it
+/// has anything else.
+fn references(array: &str) -> Option<Vec<u32>> {
+    let inner = array.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    let mut numbers = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        if tokens[at] == "null" {
+            at += 1;
+            continue;
+        }
+        numbers.push(reference(&tokens.get(at..at + 3)?.join(" "))?);
+        at += 3;
+    }
+    Some(numbers)
+}
+
 /// An array (`[…]`) with `item` added at its end.
 fn append(array: &str, item: &str) -> Result<String, String> {
     let inner = array
@@ -697,16 +707,33 @@ fn set_entry(dictionary: &str, key: &str, value: &str) -> String {
     format!("{open}{key}{space}{value}>>")
 }
 
-/// A field of the PDF's form, as signing needs to know it.
+/// The form of a PDF, and its array of fields, each with the number of the object it is if it
+/// is one of its own.
+pub(crate) struct Form {
+    pub(crate) number: Option<u32>,
+    /// The form's dictionary (`<<>>` for a PDF without a form).
+    pub(crate) dictionary: String,
+    pub(crate) fields_number: Option<u32>,
+    /// The array of fields (`[]` for none).
+    pub(crate) fields: String,
+}
+
+/// A field of the PDF's form, as signing needs to know it: one at its top or a kid of another,
+/// with the type and the value it inherits.
 pub(crate) struct FormField {
     pub(crate) number: u32,
     /// Its partial name (`/T`).
     pub(crate) name: String,
+    /// Whether it is at the top of the form, where its partial name is its whole name.
+    pub(crate) top: bool,
     /// Whether it is a signature field (`/FT/Sig`).
     pub(crate) signature: bool,
     /// Whether it has a value: for a signature field, whether it is signed.
     pub(crate) signed: bool,
 }
+
+/// How deeply the fields of a form may nest, more than forms do.
+const MAX_FIELD_DEPTH: usize = 32;
 
 /// Where an object is.
 #[derive(Clone, Copy)]
@@ -915,25 +942,123 @@ impl<'a> File<'a> {
     }
 
     /// The fields of a form's array of fields (`[…]`), with their names as text.
-    pub(crate) fn fields(&self, array: &str) -> Vec<FormField> {
-        array
-            .trim_matches(['[', ']'])
-            .split(" R")
-            .filter_map(|reference| reference.split_whitespace().next()?.parse::<u32>().ok())
-            .filter_map(|number| {
-                budget::check_time();
-                let body = self.dictionary(number).ok()?;
-                let name = parse::entry(&body, "/T")
-                    .map(|value| self.text(number, value.trim()))
-                    .unwrap_or_default();
-                Some(FormField {
-                    number,
-                    name,
-                    signature: parse::entry(&body, "/FT").is_some_and(|kind| kind.trim() == "/Sig"),
-                    signed: parse::entry(&body, "/V").is_some_and(|value| value.trim() != "null"),
-                })
-            })
-            .collect()
+    /// The fields of a form's array of fields (`[…]`) and their kids, in order, with their names
+    /// as text. A reference to an object the file does not have is null, and left out; a field
+    /// that cannot be read makes the form unreadable.
+    pub(crate) fn fields(&self, array: &str) -> Result<Vec<FormField>, String> {
+        let unreadable = || "the form's fields cannot be read".to_owned();
+        let mut fields = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        // Fields to read, the next last: number, depth, and the type and value inherited.
+        let mut pending: Vec<(u32, usize, Option<String>, Option<String>)> = references(array)
+            .ok_or_else(unreadable)?
+            .into_iter()
+            .rev()
+            .map(|number| (number, 0, None, None))
+            .collect();
+        while let Some((number, depth, kind, value)) = pending.pop() {
+            budget::check_time();
+            if !self.objects.contains_key(&number) {
+                continue;
+            }
+            if !seen.insert(number) {
+                return Err(
+                    "the form's fields cannot be read: a field is a kid of itself or of two fields"
+                        .to_owned(),
+                );
+            }
+            if depth > MAX_FIELD_DEPTH {
+                return Err("the form's fields are nested too deeply".to_owned());
+            }
+            let body = self.dictionary(number).map_err(|_| unreadable())?;
+            let entry = |key: &str| parse::entry(&body, key).map(|value| value.trim().to_owned());
+            let name = entry("/T");
+            // A widget of a field, not a field of its own.
+            if depth > 0 && name.is_none() && entry("/Subtype").as_deref() == Some("/Widget") {
+                continue;
+            }
+            let kind = entry("/FT").or(kind);
+            let value = entry("/V").or(value).filter(|value| value != "null");
+            if let Some(kids) = entry("/Kids") {
+                let kids = self.resolve(&kids)?.unwrap_or_else(|| "[]".to_owned());
+                let kids = references(&kids).ok_or_else(unreadable)?;
+                pending.extend(
+                    kids.into_iter()
+                        .rev()
+                        .map(|kid| (kid, depth + 1, kind.clone(), value.clone())),
+                );
+            }
+            let signature = kind.as_deref() == Some("/Sig");
+            fields.push(FormField {
+                number,
+                name: name.map(|name| self.text(number, &name)).unwrap_or_default(),
+                top: depth == 0,
+                signature,
+                signed: value.is_some(),
+            });
+        }
+        Ok(fields)
+    }
+
+    /// The form of the catalog and its array of fields.
+    pub(crate) fn form(&self, catalog: &str) -> Result<Form, String> {
+        let (number, dictionary) = match parse::entry(catalog, "/AcroForm").map(str::trim) {
+            None => (None, "<<>>".to_owned()),
+            Some(form) if form.starts_with("<<") => (None, form.to_owned()),
+            Some(form) => {
+                let number = reference(form).ok_or("the PDF's form cannot be read")?;
+                (Some(number), self.dictionary(number)?)
+            }
+        };
+        let (fields_number, fields) = match parse::entry(&dictionary, "/Fields").map(str::trim) {
+            None => (None, "[]".to_owned()),
+            Some(array) if array.starts_with('[') => (None, array.to_owned()),
+            Some(array) => {
+                let number = reference(array).ok_or("the form's fields cannot be read")?;
+                (Some(number), self.body(number)?.trim().to_owned())
+            }
+        };
+        Ok(Form {
+            number,
+            dictionary,
+            fields_number,
+            fields,
+        })
+    }
+
+    /// The certification of the PDF: the signature its permissions name (`/Perms/DocMDP`), if
+    /// it has one.
+    pub(crate) fn certification(&self, catalog: &str) -> Result<Option<String>, String> {
+        let unreadable = || "the certification of the PDF cannot be read".to_owned();
+        let Some(perms) = parse::entry(catalog, "/Perms") else {
+            return Ok(None);
+        };
+        let Some(perms) = self.resolve(perms)? else {
+            return Ok(None);
+        };
+        if !perms.starts_with("<<") {
+            return Err(unreadable());
+        }
+        let Some(certification) = parse::entry(&perms, "/DocMDP") else {
+            return Ok(None);
+        };
+        match self.resolve(certification)? {
+            Some(signature) if signature.starts_with("<<") => Ok(Some(signature)),
+            Some(_) => Err(unreadable()),
+            None => Ok(None),
+        }
+    }
+
+    /// `value`, or the object it refers to: `None` for `null` and for a reference to an object
+    /// the file does not have (which is null, ISO 32000-1, §7.3.10).
+    fn resolve(&self, value: &str) -> Result<Option<String>, String> {
+        let value = value.trim();
+        match reference(value) {
+            Some(number) if !self.objects.contains_key(&number) => Ok(None),
+            Some(number) => self.body(number).map(Some),
+            None if value == "null" => Ok(None),
+            None => Ok(Some(value.to_owned())),
+        }
     }
 
     /// A text string of object `number`, decrypted where the PDF is encrypted.

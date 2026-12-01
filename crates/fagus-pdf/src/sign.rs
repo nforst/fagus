@@ -1480,7 +1480,9 @@ mod tests {
             Some(number) => file.dictionary(number).expect("form"),
             None => form,
         };
-        let fields = file.fields(parse::entry(&form, "/Fields").expect("fields"));
+        let fields = file
+            .fields(parse::entry(&form, "/Fields").expect("fields"))
+            .expect("fields");
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].name, "Signature1");
         assert!(fields[0].signature && fields[0].signed);
@@ -1506,6 +1508,7 @@ mod tests {
         };
         let names: Vec<String> = file
             .fields(parse::entry(&form, "/Fields").expect("fields"))
+            .expect("fields")
             .into_iter()
             .map(|field| field.name)
             .collect();

@@ -442,6 +442,78 @@ fn refuses_what_it_cannot_sign_and_says_why() {
     assert!(error.contains("cross-reference"), "{error}");
 }
 
+/// A page of `annotations` with the form `fields`, and the objects after them from 4 on.
+fn with_form(fields: &str, annotations: &str, more: &[&str]) -> Vec<u8> {
+    let catalog = format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields {fields} /SigFlags 3 >> >>");
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots {annotations} >>"
+    );
+    let mut objects = vec![
+        catalog.as_str(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        page.as_str(),
+    ];
+    objects.extend_from_slice(more);
+    handmade(&objects)
+}
+
+/// The dictionary of a signature (made by another program, its value left out), certifying
+/// with `/P` `permissions` if any.
+fn signature_dictionary(permissions: Option<u8>) -> String {
+    let reference = permissions.map_or_else(String::new, |p| {
+        format!(
+            " /Reference [<< /Type /SigRef /TransformMethod /DocMDP /TransformParams \
+             << /Type /TransformParams /P {p} /V /1.2 >> >>]"
+        )
+    });
+    format!(
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached{reference} \
+         /ByteRange [0 0 0 0] /Contents <00> >>"
+    )
+}
+
+#[test]
+fn finds_the_signatures_of_fields_inside_other_fields() {
+    // A signed field that is the kid of another: a certification must still be the first.
+    let signed = signature_dictionary(None);
+    let pdf = with_form(
+        "[4 0 R]",
+        "[5 0 R]",
+        &[
+            "<< /T (Freigabe) /FT /Sig /Kids [5 0 R] >>",
+            "<< /Parent 4 0 R /T (Leitung) /V 6 0 R /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>",
+            &signed,
+        ],
+    );
+    let error = sign_error(sign(&pdf, signature().certify(Certification::FillForms)));
+    assert!(error.contains("must be the first signature"), "{error}");
+    // Signed beside it, the new field is `Signature1`: the kid's name is `Freigabe.Leitung`.
+    let output = sign(&pdf, signature()).expect("signed");
+    let update = String::from_utf8_lossy(&output[pdf.len()..]).into_owned();
+    assert!(update.contains("/T(Signature1)"), "{update}");
+    assert!(update.contains("/Fields[4 0 R 8 0 R]"), "{update}");
+    verified(&output);
+
+    // A field among its own kids.
+    let pdf = with_form("[4 0 R]", "[]", &["<< /T (a) /FT /Tx /Kids [4 0 R] >>"]);
+    let error = sign_error(sign(&pdf, signature()));
+    assert!(error.contains("the form's fields cannot be read"), "{error}");
+}
+
+#[test]
+fn finds_certifications_named_by_indirect_permissions() {
+    let certifying = signature_dictionary(Some(2));
+    let pdf = handmade(&[
+        "<< /Type /Catalog /Pages 2 0 R /Perms 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /DocMDP 5 0 R >>",
+        &certifying,
+    ]);
+    let error = sign_error(sign(&pdf, signature().certify(Certification::Annotate)));
+    assert!(error.contains("the PDF is certified already"), "{error}");
+}
+
 #[test]
 fn signs_encrypted_pdfs_with_one_of_their_passwords() {
     let encryption = Encryption::new().user_password("öffnen").owner_password("ändern");
