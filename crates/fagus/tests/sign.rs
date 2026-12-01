@@ -614,6 +614,40 @@ fn respects_certifications_and_locks_however_they_are_written() {
 }
 
 #[test]
+fn refuses_boxes_and_units_that_are_no_finite_numbers() {
+    for page in [
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 inf 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /CropBox [0 0 1e39 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /UserUnit NaN /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Rotate inf /Resources << >> >>",
+    ] {
+        let pdf = handmade(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            page,
+        ]);
+        let error = sign_error(sign(&pdf, signature().visible_at(1, 10.0, 10.0, 50.0, 20.0)));
+        assert!(error.contains("of page 1 cannot be read"), "{page}: {error}");
+        // Invisible, the signature needs nothing of the page's boxes.
+        verified(&sign(&pdf, signature()).expect("signed"));
+    }
+    let pdf = turned();
+    let error = sign_error(sign(
+        &pdf,
+        signature().visible_at(1, 10.0, 10.0, f32::INFINITY, 20.0),
+    ));
+    assert!(error.contains("not a finite area"), "{error}");
+    // A unit so small that the area's numbers in it are none.
+    let pdf = handmade(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /UserUnit 1e-40 /Resources << >> >>",
+    ]);
+    let error = sign_error(sign(&pdf, signature().visible_at(1, 10.0, 10.0, 50.0, 20.0)));
+    assert!(error.contains("too far from the page"), "{error}");
+}
+
+#[test]
 fn counts_the_pages_through_the_page_tree() {
     let page = |parent: u32| {
         format!("<< /Type /Page /Parent {parent} 0 R /MediaBox [0 0 200 200] /Resources << >> >>")

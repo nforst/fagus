@@ -765,30 +765,41 @@ struct Geometry {
 impl Geometry {
     /// The rectangle of `area` in the page's user space, as `/Rect` takes it.
     fn rect(&self, area: Area) -> Result<[f32; 4], String> {
-        if !(area.width > 0.0 && area.height > 0.0 && area.x.is_finite() && area.y.is_finite()) {
+        if [area.x, area.y, area.width, area.height]
+            .iter()
+            .any(|number| !number.is_finite())
+        {
+            return Err("the area of the signature is not a finite area".to_owned());
+        }
+        if !(area.width > 0.0 && area.height > 0.0) {
             return Err("the area of the signature is empty".to_owned());
         }
         let unit = |points: f32| points / self.user_unit;
         let (x, y, width, height) = (unit(area.x), unit(area.y), unit(area.width), unit(area.height));
         let [left, bottom, right, top] = self.shown;
         // From the top left corner of the page as it shows, along its rotation.
-        Ok(match self.quarter_turns {
+        let rect = match self.quarter_turns {
             1 => [left + y, bottom + x, left + y + height, bottom + x + width],
             2 => [right - x - width, bottom + y, right - x, bottom + y + height],
             3 => [right - y - height, top - x - width, right - y, top - x],
             _ => [left + x, top - y - height, left + x + width, top - y],
-        })
+        };
+        // Numbers too large for the page's units.
+        if rect.iter().any(|number| !number.is_finite()) {
+            return Err("the area of the signature is too far from the page".to_owned());
+        }
+        Ok(rect)
     }
 }
 
-/// The numbers of a rectangle (`[a b c d]`), normalized to left, bottom, right, top.
+/// The numbers of a rectangle (`[a b c d]`), normalized to left, bottom, right, top; `None`
+/// unless it has four finite numbers.
 fn rectangle(value: &str) -> Option<[f32; 4]> {
     let inner = value.trim().strip_prefix('[')?.strip_suffix(']')?;
     let numbers: Vec<f32> = inner
         .split_whitespace()
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
+        .map(|number| number.parse::<f32>().ok().filter(|number| number.is_finite()))
+        .collect::<Option<_>>()?;
     let [a, b, c, d] = <[f32; 4]>::try_from(numbers).ok()?;
     Some([a.min(c), b.min(d), a.max(c), b.max(d)])
 }
@@ -1683,6 +1694,29 @@ mod tests {
                 })
                 .is_err()
         );
+        // Numbers that are none, or that grow too large in the page's units.
+        for area in [
+            Area {
+                width: f32::INFINITY,
+                ..AREA
+            },
+            Area {
+                x: f32::NEG_INFINITY,
+                ..AREA
+            },
+            Area {
+                x: 3e38,
+                width: 3e38,
+                ..AREA
+            },
+        ] {
+            assert!(page(0, 1.0).rect(area).is_err(), "{area:?}");
+        }
+        assert!(page(0, 1e-40).rect(AREA).is_err());
+        assert_eq!(rectangle("[0 0 inf 100]"), None);
+        assert_eq!(rectangle("[0 0 NaN 100]"), None);
+        assert_eq!(rectangle("[0 0 1e39 100]"), None);
+        assert_eq!(rectangle("[ 10 100 0 -5 ]"), Some([0.0, -5.0, 10.0, 100.0]));
     }
 
     use super::*;
