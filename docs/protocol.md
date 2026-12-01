@@ -439,8 +439,8 @@ left out:
 The header of `P` has `id`, `pages` (of the PDF), an empty `diagnostics`, `timings` with only
 `pdf`, `signed` (`true`), `encrypted` (whether the PDF is encrypted, as the PDF given was; a
 password given for a PDF without encryption is not used), `forms` (whether its form has fields to
-fill in besides the signature fields, as `forms` of a render says of the form controls), `rss`
-and `maxRss`. `E` has `id`, `message` and `diagnostics`, which is empty but for `limit.memory` or
+fill in besides the signature fields, which the PDF given had: unlike the `P` of `R`, whose
+`forms` says that the request asked for `forms: true`), `rss` and `maxRss`. `E` has `id`, `message` and `diagnostics`, which is empty but for `limit.memory` or
 `limit.time`. The messages say why: `the PDF is encrypted, and its password was not given`,
 `the permissions of the encrypted PDF do not allow adding a signature field: it needs its owner
 password`, `the PDF is certified to allow no changes, so it cannot be signed again`, `the area of the

@@ -640,9 +640,10 @@ pub struct Output {
     /// Whether the PDF is encrypted: by [`Document::encrypt`], or as the PDF [`Sign`] signed
     /// was.
     pub encrypted: bool,
-    /// Whether the PDF has fields of an interactive form to fill in, signature fields aside: the
-    /// form controls of a document rendered with [`Document::forms`], or those of the PDF
-    /// [`Sign`] signed.
+    /// Whether the PDF has fields of an interactive form to fill in, signature fields aside: for
+    /// a render, whether [`Document::forms`] made fields of form controls (`false` for a
+    /// document without any, also with `forms(true)`); for [`Sign`], whether the PDF given has
+    /// such fields.
     pub forms: bool,
     /// Where the elements with an `id` ended up, if the document asked for it with
     /// [`Document::report_layout`].

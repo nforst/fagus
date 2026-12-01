@@ -240,7 +240,7 @@ font whose first could not be loaded, the sprites and images of inline SVG, and 
 | `diagnostics` | `Vec<Diagnostic>` | CSS that was ignored, resources that are missing, warnings about the PDF |
 | `timings` | `Timings` | `parse`, `style`, `layout`, `paint` and `pdf`, each a `Duration` |
 | `encrypted` | `bool` | Whether the PDF is encrypted (`encrypt`) |
-| `forms` | `bool` | Whether the PDF has fields to fill in (`forms(true)` and form controls), signature fields aside |
+| `forms` | `bool` | Whether the PDF has fields to fill in, signature fields aside: for a render, whether `forms(true)` made fields of form controls (`false` for a document without any); for `Sign`, whether the PDF given has such fields |
 | `layout` | `Option<Layout>` | Where the elements with an `id` ended up, with `report_layout(true)` |
 
 A `Diagnostic` has a `severity` (`Severity::Info`, `Warning` or `Error`, ordered so that
