@@ -637,6 +637,13 @@ pub struct Output {
     pub pages: usize,
     pub diagnostics: Vec<Diagnostic>,
     pub timings: Timings,
+    /// Whether the PDF is encrypted: by [`Document::encrypt`], or as the PDF [`Sign`] signed
+    /// was.
+    pub encrypted: bool,
+    /// Whether the PDF has fields of an interactive form to fill in, signature fields aside: the
+    /// form controls of a document rendered with [`Document::forms`], or those of the PDF
+    /// [`Sign`] signed.
+    pub forms: bool,
     /// Where the elements with an `id` ended up, if the document asked for it with
     /// [`Document::report_layout`].
     pub layout: Option<Layout>,
@@ -1449,6 +1456,9 @@ impl Inner {
             );
             view
         });
+        let forms = fields
+            .iter()
+            .any(|field| !matches!(field.kind, fagus_pdf::FieldKind::Signature));
         let options = fagus_pdf::Options {
             conformance,
             attachments: input.attachments.clone(),
@@ -1515,6 +1525,8 @@ impl Inner {
             pages: page_count,
             diagnostics,
             timings,
+            encrypted: input.encryption.is_some(),
+            forms,
             layout,
             #[cfg(feature = "inspect")]
             inspection,

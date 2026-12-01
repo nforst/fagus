@@ -93,6 +93,15 @@ impl Prepared {
 /// Width of each number of the byte range placeholder.
 const RANGE_DIGITS: usize = 10;
 
+/// Whether the form of `file` has fields to fill in, signature fields aside.
+pub(crate) fn has_fields_to_fill(file: &File<'_>) -> Result<bool, String> {
+    let form = file.form(&file.catalog()?)?;
+    Ok(file
+        .fields(&form.fields)?
+        .iter()
+        .any(|field| field.kind.as_deref().is_some_and(|kind| kind != "/Sig")))
+}
+
 /// The number of pages of `file`, through its page tree (see [`File::pages`]).
 pub(crate) fn page_count(file: &File<'_>) -> Result<usize, String> {
     Ok(file.pages(&file.catalog()?, None)?.0)
@@ -885,6 +894,8 @@ pub(crate) struct FormField {
     pub(crate) name: String,
     /// Whether it is at the top of the form, where its partial name is its whole name.
     pub(crate) top: bool,
+    /// Its type (`/FT`), such as `/Sig` or `/Tx`, if it has one.
+    pub(crate) kind: Option<String>,
     /// Whether it is a signature field (`/FT/Sig`).
     pub(crate) signature: bool,
     /// Whether it has a value: for a signature field, whether it is signed.
@@ -1158,6 +1169,7 @@ impl<'a> File<'a> {
                 top: depth == 0,
                 signature,
                 signed: value.is_some(),
+                kind,
                 value,
                 lock: entry("/Lock"),
             });

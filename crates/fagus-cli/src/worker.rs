@@ -563,15 +563,21 @@ mod tests {
 
     #[test]
     fn signs_finished_pdfs_and_asks_the_caller_what_the_signature_needs() {
-        // A PDF to sign, rendered first by the same worker.
-        let input = frame(
+        // A PDF to sign, rendered first by the same worker, and one encrypted with a form.
+        let mut input = frame(
             RENDER,
             &json!({ "id": 1, "html": 0, "created": "2026-11-02T12:00:00Z" }),
             &[b"<p>Rechnung</p>"],
         );
+        input.extend(frame(
+            RENDER,
+            &json!({ "id": 1, "html": 0, "forms": true, "encryption": { "userPassword": "öffnen" } }),
+            &[b"<p>Rechnung <input name=nummer value=42></p>"],
+        ));
         let output = Shared::default();
         serve(engine(), io::Cursor::new(input), output.clone()).expect("served");
-        let pdf = frames(&output.0.lock().expect("lock"))[1].blobs[0].clone();
+        let rendered = frames(&output.0.lock().expect("lock"));
+        let (pdf, form) = (rendered[1].blobs[0].clone(), rendered[2].blobs[0].clone());
         let signing = |name: &str| {
             std::fs::read(format!(
                 "{}/../../tests/signing/{name}",
@@ -610,6 +616,15 @@ mod tests {
                 vec![&pdf[..], &p12[..]],
             ),
             (json!({ "id": 7, "pdf": 0 }), vec![&pdf[..], &p12[..]]),
+            // A password for a PDF that has none, and the PDF with a form and a password.
+            (
+                json!({ "id": 8, "pdf": 0, "signature": with_key, "password": "öffnen" }),
+                vec![&pdf[..], &p12[..]],
+            ),
+            (
+                json!({ "id": 9, "pdf": 0, "signature": with_key, "password": "öffnen" }),
+                vec![&form[..], &p12[..]],
+            ),
         ] {
             input.extend(frame(SIGN_PDF, &header, &blobs));
         }
@@ -621,6 +636,8 @@ mod tests {
         assert_eq!(answers[1].header["id"], 2);
         assert_eq!(answers[1].header["signed"], true);
         assert_eq!(answers[1].header["pages"], 1);
+        assert_eq!(answers[1].header["encrypted"], false);
+        assert_eq!(answers[1].header["forms"], false);
         assert!(
             answers[1].blobs[0].starts_with(&pdf),
             "the PDF is the start of the signed one"
@@ -638,6 +655,14 @@ mod tests {
         refused(5, 5, "cross-reference");
         refused(6, 6, "data block 3 is missing");
         refused(7, 7, "invalid request");
+        // `encrypted` and `forms` say what the signed PDF is, not what the request gave.
+        assert_eq!(answers[8].header["id"], 8);
+        assert_eq!(answers[8].header["encrypted"], false);
+        assert_eq!(answers[8].header["forms"], false);
+        assert_eq!(answers[9].header["id"], 9);
+        assert_eq!(answers[9].header["encrypted"], true);
+        assert_eq!(answers[9].header["forms"], true);
+        assert!(answers[9].blobs[0].starts_with(&form));
     }
 
     #[test]

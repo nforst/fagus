@@ -80,15 +80,16 @@ const FORM: &str = "<!DOCTYPE html><html lang=en><title>Order</title>\
 
 #[test]
 fn prints_controls_as_they_look_without_forms() {
-    let static_pdf = render(Document::html(FORM)).pdf;
+    let static_output = render(Document::html(FORM));
+    assert!(!static_output.forms, "no fields to fill in");
+    let static_pdf = static_output.pdf;
     assert!(!contains(&static_pdf, "/AcroForm"));
     assert_eq!(render(Document::html(FORM).forms(false)).pdf, static_pdf);
     // A document without controls gets the same bytes with forms.
     let text = "<!DOCTYPE html><p>No controls";
-    assert_eq!(
-        render(Document::html(text).forms(true)).pdf,
-        render(Document::html(text)).pdf
-    );
+    let output = render(Document::html(text).forms(true));
+    assert!(!output.forms, "no fields to fill in");
+    assert_eq!(output.pdf, render(Document::html(text)).pdf);
 }
 
 #[test]
@@ -96,6 +97,7 @@ fn makes_fields_of_controls() {
     let output = render(Document::html(FORM).forms(true));
     let pdf = &output.pdf;
     assert_eq!(output.pages, 1);
+    assert!(output.forms && !output.encrypted);
     assert!(contains(pdf, "/AcroForm"));
     assert!(!contains(pdf, "/NeedAppearances"));
     assert!(!contains(pdf, "fagus-field:"));

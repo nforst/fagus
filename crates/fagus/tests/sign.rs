@@ -267,6 +267,8 @@ fn signs_pdfs_other_programs_wrote_and_keeps_their_form() {
         .expect("signed");
     assert!(output.pdf.starts_with(&pdf));
     assert_eq!(output.pages, 3);
+    // Its text field is a field to fill in.
+    assert!(output.forms && !output.encrypted);
     verified(&output.pdf);
     qpdf_check(&output.pdf);
     let update = String::from_utf8_lossy(&output.pdf[pdf.len()..]).into_owned();
@@ -756,6 +758,8 @@ fn signs_encrypted_pdfs_with_one_of_their_passwords() {
             .expect("signed");
         assert!(output.pdf.starts_with(&pdf));
         assert_eq!(output.pages, 1);
+        // The signature field is none to fill in.
+        assert!(output.encrypted && !output.forms);
     }
 }
 

@@ -543,6 +543,8 @@ pub fn sign_existing(
     Ok(Signed {
         pdf: signed.pdf,
         pages: signed.pages,
+        encrypted: signed.encrypted,
+        forms: signed.forms,
     })
 }
 
@@ -554,6 +556,10 @@ pub struct Signed {
     pub pdf: Vec<u8>,
     /// Its number of pages.
     pub pages: usize,
+    /// Whether it is encrypted, as the PDF given was.
+    pub encrypted: bool,
+    /// Whether its form has fields to fill in besides the signature fields.
+    pub forms: bool,
 }
 
 /// Signs `pdf`, encrypted with AES-256 (as Fagus encrypts) and one of the passwords of
@@ -575,6 +581,9 @@ struct Inner {
     pdf: Vec<u8>,
     /// The number of pages of a PDF signed as it is (0 for one Fagus has just rendered).
     pages: usize,
+    encrypted: bool,
+    /// Whether the form of a PDF signed as it is has fields to fill in.
+    forms: bool,
 }
 
 fn sign_inner(
@@ -610,7 +619,12 @@ fn sign_inner(
             }
         }
     }
-    let pages = if existing { update::page_count(&file)? } else { 0 };
+    let (pages, forms) = if existing {
+        (update::page_count(&file)?, update::has_fields_to_fill(&file)?)
+    } else {
+        (0, false)
+    };
+    let encrypted = encryptor.is_some();
     if signature.archive && (signature.timestamper.is_none() || signature.revocation.is_none()) {
         return Err(
             "an archive timestamp (B-LTA) needs a timestamp (B-T) and revocation data (B-LT)".to_owned(),
@@ -720,7 +734,12 @@ fn sign_inner(
                 token_certificates,
                 encryptor.as_mut(),
             )?;
-            return Ok(Inner { pdf, pages });
+            return Ok(Inner {
+                pdf,
+                pages,
+                encrypted,
+                forms,
+            });
         }
         room = signed.len() + OVERHEAD;
     }

@@ -239,6 +239,8 @@ font whose first could not be loaded, the sprites and images of inline SVG, and 
 | `pages` | `usize` | The number of pages |
 | `diagnostics` | `Vec<Diagnostic>` | CSS that was ignored, resources that are missing, warnings about the PDF |
 | `timings` | `Timings` | `parse`, `style`, `layout`, `paint` and `pdf`, each a `Duration` |
+| `encrypted` | `bool` | Whether the PDF is encrypted (`encrypt`) |
+| `forms` | `bool` | Whether the PDF has fields to fill in (`forms(true)` and form controls), signature fields aside |
 | `layout` | `Option<Layout>` | Where the elements with an `id` ended up, with `report_layout(true)` |
 
 A `Diagnostic` has a `severity` (`Severity::Info`, `Warning` or `Error`, ordered so that
@@ -407,7 +409,7 @@ let output = Sign::new(std::fs::read("encrypted.pdf")?, signature.visible_at(1, 
 | `encryption(Encryption)` | The user or the owner password of an encrypted PDF; either opens it |
 | `time(Date)` | The time of signing, unless the signature has its own; now if not set |
 | `limits(Limits)` | The memory budget and time limit (default `Limits::new()`); the PDF counts against the budget, and the time runs while a `Signer`, `Timestamper` or `Revocation` answers |
-| `write()` | Signs, and returns an `Output` with `pdf`, `pages` and `timings.pdf` |
+| `write()` | Signs, and returns an `Output` with `pdf`, `pages`, `encrypted` and `forms` (of the PDF given: whether it is encrypted, and whether its form has fields to fill in besides signature fields) and `timings.pdf` |
 
 The signature is any `Signature`, placed with `visible_at` or invisible; `visible_on` needs the
 HTML of a document and is refused. `write()` fails with `Error::Pdf` holding `PdfError::Sign`,

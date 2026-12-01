@@ -86,8 +86,8 @@ impl Sign {
         self
     }
 
-    /// Signs the PDF, on this thread: the [`Output`] has the signed PDF, its number of pages and
-    /// the time it took (`timings.pdf`). Fails with [`crate::PdfError::Sign`], saying why, or
+    /// Signs the PDF, on this thread: the [`Output`] has the signed PDF, its number of pages,
+    /// whether it is encrypted and has fields to fill in, and the time it took (`timings.pdf`). Fails with [`crate::PdfError::Sign`], saying why, or
     /// when the budget or the time runs out.
     pub fn write(&self) -> Result<Output, Error> {
         let start = Instant::now();
@@ -111,6 +111,8 @@ impl Sign {
         Ok(Output {
             pdf: signed.pdf,
             pages: signed.pages,
+            encrypted: signed.encrypted,
+            forms: signed.forms,
             timings: Timings {
                 pdf: start.elapsed(),
                 ..Timings::default()

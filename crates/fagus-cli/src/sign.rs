@@ -38,10 +38,6 @@ pub(crate) fn answer(
     caller: Option<&Arc<dyn Caller>>,
 ) -> Answer {
     let id = header.get("id").and_then(Value::as_u64);
-    let encrypted = header
-        .get("password")
-        .and_then(Value::as_str)
-        .is_some_and(|password| !password.is_empty());
     let signed = sign(header, blobs, limits, caller).and_then(|sign| {
         sign.write().map_err(|error| {
             let code = match error {
@@ -62,9 +58,9 @@ pub(crate) fn answer(
     match signed {
         Ok(output) => Answer::Pdf {
             header: json!({
-                "encrypted": encrypted,
+                "encrypted": output.encrypted,
                 "signed": true,
-                "forms": false,
+                "forms": output.forms,
                 "id": id,
                 "pages": output.pages,
                 "diagnostics": [],
