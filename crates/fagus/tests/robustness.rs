@@ -983,3 +983,15 @@ fn draws_a_dilation_of_an_svg_across_the_page_at_a_lower_scale() {
         2,
     );
 }
+
+#[test]
+fn draws_a_box_that_an_svg_filter_dilates_far_in_fewer_pixels() {
+    // resvg looked at the 250 by 250 pixels around each of the box's pixels at 300 ppi, which
+    // took a minute and a half in a release build, and the time limit could not stop it.
+    renders_quickly(
+        "<svg width=0 height=0><filter id=m><feMorphology operator=dilate radius=40 /></filter></svg>\
+         <div style='filter: url(#m); width: 300px; height: 300px; background: linear-gradient(red, blue)'>x</div>",
+        None,
+        2,
+    );
+}

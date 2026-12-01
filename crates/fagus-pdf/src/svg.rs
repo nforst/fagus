@@ -1905,13 +1905,54 @@ fn absolute_length(value: &str) -> Option<f32> {
 
 /// Draws an SVG into pixels with resvg; `None` where tiny-skia panics on its geometry (a mask of
 /// shapes of a trillion pixels drawn on a mask of its own), and the pixels are then not to be
-/// used.
+/// used. An SVG whose filters would take resvg long at the scale of the pixels (see
+/// [`crate::svg_limits::FilterWork`]) is drawn into fewer pixels, which are then stretched over
+/// them.
 pub(crate) fn render(
     tree: &Tree,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut<'_>,
 ) -> Option<()> {
-    fagus_css::guarded(|| resvg::render(tree, transform, pixmap))
+    let work = crate::svg_limits::FilterWork::of(tree);
+    if work.is_empty() {
+        return fagus_css::guarded(|| resvg::render(tree, transform, pixmap));
+    }
+    // The time limit cannot stop resvg once it filters: it is looked at before.
+    fagus_dom::budget::check_time_now();
+    if fagus_dom::budget::spent() {
+        return None;
+    }
+    let scale = libm::hypotf(transform.sx, transform.ky).max(libm::hypotf(transform.kx, transform.sy));
+    let (width, height) = (pixmap.width() as f32, pixmap.height() as f32);
+    // resvg cuts the regions of filters to five times the size of the pixels it draws into.
+    let fitting = work.scale(scale, |fitting| {
+        let factor = fitting / scale;
+        (width * factor * 5.0, height * factor * 5.0)
+    });
+    let factor = fitting / scale;
+    if !(factor > 0.0 && factor < 1.0) {
+        return fagus_css::guarded(|| resvg::render(tree, transform, pixmap));
+    }
+    let (mut fewer, _held) = crate::raster::pixmap(
+        (width * factor).ceil().max(1.0) as u32,
+        (height * factor).ceil().max(1.0) as u32,
+    )?;
+    fagus_css::guarded(|| {
+        resvg::render(tree, transform.post_scale(factor, factor), &mut fewer.as_mut());
+    })?;
+    let paint = tiny_skia::PixmapPaint {
+        quality: tiny_skia::FilterQuality::Bilinear,
+        ..tiny_skia::PixmapPaint::default()
+    };
+    pixmap.draw_pixmap(
+        0,
+        0,
+        fewer.as_ref(),
+        &paint,
+        tiny_skia::Transform::from_scale(1.0 / factor, 1.0 / factor),
+        None,
+    );
+    Some(())
 }
 
 /// The alpha channel of an SVG image drawn at its size, for `shape-outside`: Chrome takes the

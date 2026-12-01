@@ -319,7 +319,10 @@ starts anew.
 **Differs from Chrome:** Chrome prints filtered content as an image; Fagus keeps text and shapes as
 vectors where the filter allows it (color filters, `drop-shadow()`, `opacity()`), so the text stays
 searchable. Blurs and SVG filter primitives without a CSS equivalent (turbulence, lighting,
-morphology, displacement) are rasterized at 300 ppi, as Chrome prints them.
+morphology, displacement) are rasterized at 300 ppi, as Chrome prints them. A filter that would take
+long at that resolution, such as `feMorphology` with a radius of several CSS pixels or
+`feConvolveMatrix` with a large kernel over much of a page, is rasterized at a lower one, in boxes
+as in SVG images and inline SVG, so that it takes a fraction of a second.
 
 **Not supported:** `backdrop-filter` does not filter what lies behind the box; the box is only drawn
 as an isolated group.

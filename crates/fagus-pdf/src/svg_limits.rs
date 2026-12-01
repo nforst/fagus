@@ -170,6 +170,11 @@ impl FilterWork {
         Self(filters)
     }
 
+    /// Whether the SVG has no filters.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// The work of the filters where a unit of the root's user space takes `scale` pixels, and a
     /// filter's region `most` (its width and height, at that scale) at most: resvg cuts the
     /// regions to five times the size of what it draws into, krilla-svg draws one of more than
