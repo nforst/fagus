@@ -282,7 +282,7 @@ pub(crate) fn prepare(
         fields: field_array,
     } = file.form(&catalog)?;
     let existing = file.fields(&field_array)?;
-    if fields.certify.is_some() && existing.iter().any(|field| field.signed) {
+    if fields.certify.is_some() && existing.iter().any(|field| field.signature && field.signed) {
         return Err("a certification signature must be the first signature of the PDF".to_owned());
     }
     if fields.certify.is_some() && file.certification(&catalog)?.is_some() {
@@ -1195,7 +1195,8 @@ pub(crate) struct FormField {
     pub(crate) kind: Option<Rc<str>>,
     /// Whether it is a signature field (`/FT/Sig`).
     pub(crate) signature: bool,
-    /// Whether it has a value: for a signature field, whether it is signed.
+    /// Whether it has a value: for a signature field, whether it is signed; for others, whether
+    /// it is filled in.
     pub(crate) signed: bool,
     /// Its value (`/V`), if it has one: for a signature field, its signature.
     pub(crate) value: Option<Rc<str>>,

@@ -571,6 +571,23 @@ fn finds_the_signatures_of_fields_inside_other_fields() {
 }
 
 #[test]
+fn certifies_pdfs_whose_fields_are_filled_in() {
+    // A text field with a value, inherited by its kid: filled in, not signed.
+    let pdf = with_form(
+        "[4 0 R]",
+        "[5 0 R]",
+        &[
+            "<< /T (Name) /FT /Tx /V (Max) /Kids [5 0 R] >>",
+            "<< /Parent 4 0 R /T (Vorname) /Type /Annot /Subtype /Widget /Rect [10 10 100 30] /P 3 0 R >>",
+        ],
+    );
+    let signed = sign(&pdf, signature().certify(Certification::FillForms)).expect("certified");
+    let update = String::from_utf8_lossy(&signed[pdf.len()..]).into_owned();
+    assert!(update.contains("/TransformMethod/DocMDP"), "{update}");
+    verified(&signed);
+}
+
+#[test]
 fn finds_certifications_named_by_indirect_permissions() {
     let certifying = signature_dictionary(Some(2));
     let pdf = handmade(&[
