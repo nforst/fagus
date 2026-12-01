@@ -1747,6 +1747,26 @@ fn draw_svg(surface: &mut Surface<'_>, tree: &Arc<usvg::Tree>, size: Size, cache
     if side > HUGE_SVG && scale > 0.0 {
         settings.filter_scale = settings.filter_scale.min(1000.0 / (side * scale));
     }
+    if !tree.filters().is_empty() {
+        // The time limit cannot stop resvg once it filters: it is looked at before.
+        fagus_dom::budget::check_time_now();
+        if fagus_dom::budget::spent() {
+            return;
+        }
+        // Filters that would take resvg long at krilla-svg's scale (pixels a point) are drawn
+        // at a lower one (see `FilterWork`). krilla-svg draws regions of at most 5000 pixels a
+        // side.
+        let natural = tree.size();
+        let unit = scale * (size.width() / natural.width()).max(size.height() / natural.height());
+        if unit > 0.0 && unit.is_finite() {
+            let work = svg_limits::FilterWork::of(tree);
+            let wanted = settings.filter_scale * unit;
+            let fitting = work.scale(wanted, |_| (5000.0, 5000.0));
+            if fitting < wanted {
+                settings.filter_scale = fitting / unit;
+            }
+        }
+    }
     // Without the translation, which differs from page to page: the pixels follow the scale.
     let linear = Transform::from_row(ctm.sx(), ctm.ky(), ctm.kx(), ctm.sy(), 0.0, 0.0);
     let Some(back) = linear.invert().filter(|_| !tree.filters().is_empty()) else {

@@ -967,3 +967,19 @@ fn refuses_svgs_that_expand_to_gigabytes() {
         5,
     );
 }
+
+#[test]
+fn draws_a_dilation_of_an_svg_across_the_page_at_a_lower_scale() {
+    // An SVG across the page that dilates what it draws by a unit (seven CSS pixels), twice:
+    // resvg looked at more than a thousand pixels around each of millions of pixels for each,
+    // which took 24 seconds in a release build, and the time limit could not stop it.
+    renders_quickly(
+        "<p>x</p><svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>\
+         <filter id='f' x='-10%' y='-10%' width='120%' height='120%'>\
+         <feMorphology operator='dilate' radius='1'/></filter>\
+         <g filter='url(#f)' transform='rotate(11 50 50) scale(0.9)'><rect width='100' height='100'/></g>\
+         <g filter='url(#f)'><circle cx='50' cy='50' r='40' fill='teal'/></g></svg><p>y</p>",
+        None,
+        2,
+    );
+}

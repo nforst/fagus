@@ -122,6 +122,166 @@ fn primitives_within(text: &str) -> bool {
     })
 }
 
+/// The most work the filters of an SVG drawn once may give resvg (see [`FilterWork`]): about a
+/// third of a second in a release build, as long as a dilation by a CSS pixel of an SVG across a
+/// page takes. resvg's `feMorphology` takes the extremes of all pixels in a window around each
+/// pixel, whose side grows with the scale the filter is drawn at, so its time grows with the
+/// fourth power of that scale: a dilation by a unit of an SVG of a `viewBox` of 100 units drawn
+/// across a page took 14 seconds, which the time limit cannot interrupt.
+pub(crate) const MAX_FILTER_WORK: f64 = 3e8;
+
+/// What the filters of an SVG make resvg do, as the pixels each primitive visits: one per pixel
+/// of the filter's region (the most and the slowest primitives take about 20 to 300 ns a pixel,
+/// and the pixels are limited), and for `feMorphology` and `feConvolveMatrix` one per pixel of
+/// the window or kernel around each pixel (about a nanosecond each).
+#[derive(Debug)]
+pub(crate) struct FilterWork(Vec<FilterCost>);
+
+/// A filter of an SVG as far as its work goes.
+#[derive(Debug)]
+struct FilterCost {
+    /// The size of its region, in units of the root's user space (as drawn by what it filters).
+    width: f32,
+    height: f32,
+    /// The units of the root's user space that a unit of its own takes, the largest way.
+    factor: f32,
+    /// Its primitives.
+    primitives: Vec<PrimitiveCost>,
+}
+
+/// What a primitive does for each pixel of its filter's region.
+#[derive(Debug)]
+enum PrimitiveCost {
+    /// Visits this many pixels.
+    Pixels(f32),
+    /// Visits the pixels of a window this far out across and down, in units of the user space of
+    /// the filter (`feMorphology`: twice the radius each way, rounded up to whole pixels).
+    Window(f32, f32),
+}
+
+impl FilterWork {
+    /// The filters of `tree`, of the groups in it and of the documents, masks and patterns it
+    /// draws.
+    pub(crate) fn of(tree: &usvg::Tree) -> Self {
+        let mut filters = Vec::new();
+        if !tree.filters().is_empty() {
+            walk(tree.root(), 1.0, &mut filters);
+        }
+        Self(filters)
+    }
+
+    /// The work of the filters where a unit of the root's user space takes `scale` pixels, and a
+    /// filter's region `most` (its width and height, at that scale) at most: resvg cuts the
+    /// regions to five times the size of what it draws into, krilla-svg draws one of more than
+    /// 5000 pixels a side at a lower scale.
+    pub(crate) fn at(&self, scale: f32, most: (f32, f32)) -> f64 {
+        let scale = f64::from(scale);
+        self.0
+            .iter()
+            .map(|filter| {
+                let side = |length: f32, most: f32| {
+                    (f64::from(length) * scale)
+                        .ceil()
+                        .clamp(1.0, f64::from(most).max(1.0))
+                };
+                let (width, height) = (side(filter.width, most.0), side(filter.height, most.1));
+                let factor = f64::from(filter.factor) * scale;
+                let window = |radius: f32, side: f64| ((f64::from(radius) * factor).ceil() * 2.0).min(side);
+                let per_pixel: f64 = filter
+                    .primitives
+                    .iter()
+                    .map(|primitive| match *primitive {
+                        PrimitiveCost::Pixels(pixels) => f64::from(pixels),
+                        PrimitiveCost::Window(x, y) => 1.0 + window(x, width) * window(y, height),
+                    })
+                    .sum();
+                width * height * per_pixel
+            })
+            .sum()
+    }
+
+    /// The largest scale up to `scale` (in pixels a unit of the root's user space) at which the
+    /// work stays within [`MAX_FILTER_WORK`], with regions of at most `most(scale)` pixels (see
+    /// [`FilterWork::at`]). As little as a millionth of `scale` where even that is too much.
+    pub(crate) fn scale(&self, scale: f32, most: impl Fn(f32) -> (f32, f32)) -> f32 {
+        if !(scale > 0.0 && scale.is_finite()) || self.at(scale, most(scale)) <= MAX_FILTER_WORK {
+            return scale;
+        }
+        // The work grows with the scale: halving the range between what fits and what does not,
+        // in steps of the ratio between them.
+        let (mut low, mut high) = (scale * 1e-6, scale);
+        if self.at(low, most(low)) > MAX_FILTER_WORK {
+            return low;
+        }
+        for _ in 0..24 {
+            let middle = (low * high).sqrt();
+            if self.at(middle, most(middle)) <= MAX_FILTER_WORK {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+}
+
+/// Adds the filters of `group` and what it holds to `filters`, where a unit of the user space of
+/// `group`'s document takes `outer` units of the root's.
+fn walk(group: &usvg::Group, outer: f32, filters: &mut Vec<FilterCost>) {
+    let scale = |transform: usvg::Transform| {
+        libm::hypotf(transform.sx, transform.ky).max(libm::hypotf(transform.kx, transform.sy))
+    };
+    let transform = group.abs_transform();
+    let factor = outer * scale(transform);
+    for filter in group.filters() {
+        // The region as it lies in the root's user space, also where it is turned.
+        let Some(region) = filter.rect().transform(transform) else {
+            continue;
+        };
+        let primitives = filter
+            .primitives()
+            .iter()
+            .map(|primitive| match primitive.kind() {
+                usvg::filter::Kind::Morphology(morphology) => {
+                    PrimitiveCost::Window(morphology.radius_x().get(), morphology.radius_y().get())
+                }
+                usvg::filter::Kind::ConvolveMatrix(convolve) => PrimitiveCost::Pixels(
+                    1.0 + (convolve.matrix().columns() as f32) * (convolve.matrix().rows() as f32) * 2.0,
+                ),
+                _ => PrimitiveCost::Pixels(1.0),
+            })
+            .collect();
+        filters.push(FilterCost {
+            width: region.width() * outer,
+            height: region.height() * outer,
+            factor,
+            primitives,
+        });
+    }
+    for node in group.children() {
+        let own = outer * scale(node.abs_transform());
+        match node {
+            usvg::Node::Group(child) => walk(child, outer, filters),
+            // A document of its own, scaled to the image's size.
+            usvg::Node::Image(image) => {
+                if let usvg::ImageKind::SVG(tree) = image.kind()
+                    && !tree.filters().is_empty()
+                {
+                    let size = tree.size();
+                    let fit =
+                        (image.size().width() / size.width()).max(image.size().height() / size.height());
+                    walk(tree.root(), own * fit, filters);
+                }
+                continue;
+            }
+            usvg::Node::Path(_) | usvg::Node::Text(_) => {}
+        }
+        // Masks, clip paths, patterns, the elements of `feImage` and the glyphs of text, in the
+        // user space of the node.
+        node.subroots(|root| walk(root, own, filters));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
@@ -186,5 +346,81 @@ mod tests {
         assert!(primitives_within(&filter(MAX_PRIMITIVES - 2)));
         assert!(!primitives_within(&filter(MAX_PRIMITIVES - 1)));
         assert!(!primitives_within(&filter(1000)));
+    }
+
+    /// The work of the filters of an SVG of a `viewBox` of 100 units drawn `width` CSS pixels
+    /// wide, as krilla-svg draws them (four pixels a point), and the scale at which they fit.
+    fn filter_work(primitives: &str, width: f32) -> (f64, f32, f32) {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>\
+             <filter id='f' x='-10%' y='-10%' width='120%' height='120%'>{primitives}</filter>\
+             <g filter='url(#f)' transform='rotate(11 50 50) scale(0.9)'><rect width='100' height='100'/></g></svg>"
+        );
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).expect("parsed");
+        let work = FilterWork::of(&tree);
+        let scale = width / 100.0 * 0.75 * 4.0;
+        let most = |_| (5000.0, 5000.0);
+        let fitting = work.scale(scale, most);
+        (work.at(scale, most(scale)), scale, fitting)
+    }
+
+    #[test]
+    fn draws_filters_that_take_long_at_a_lower_scale() {
+        // As the fuzz target `svg` found it: a dilation by a unit of an SVG across a page, which
+        // took ten seconds in a release build, twice.
+        let dilation = "<feMorphology operator='dilate' radius='1'/>";
+        let (work, scale, fitting) = filter_work(dilation, 700.0);
+        assert!(work > 20.0 * MAX_FILTER_WORK, "{work}");
+        assert!(fitting < scale * 0.6, "{fitting} of {scale}");
+        let tree = usvg::Tree::from_str(
+            &format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><filter id='f'>{dilation}</filter>\
+                 <rect width='100' height='100' filter='url(#f)'/></svg>"
+            ),
+            &usvg::Options::default(),
+        )
+        .expect("parsed");
+        let work = FilterWork::of(&tree);
+        let fitting = work.scale(scale, |_| (5000.0, 5000.0));
+        assert!(work.at(fitting, (5000.0, 5000.0)) <= MAX_FILTER_WORK);
+        assert!(work.at(fitting * 1.01, (5000.0, 5000.0)) > MAX_FILTER_WORK);
+        // A kernel of a hundred by a hundred.
+        let kernel = format!(
+            "<feConvolveMatrix order='100' kernelMatrix='{}'/>",
+            "1 ".repeat(10_000)
+        );
+        let (_, scale, fitting) = filter_work(&kernel, 300.0);
+        assert!(fitting < scale * 0.2, "{fitting} of {scale}");
+        // A radius of a billion units, whose window is all of the region: as few pixels as it
+        // takes.
+        let (_, scale, fitting) = filter_work("<feMorphology radius='1e9'/>", 700.0);
+        assert!(fitting > 0.0 && fitting < scale * 0.1, "{fitting} of {scale}");
+    }
+
+    #[test]
+    fn draws_common_filters_at_their_scale() {
+        for (primitives, width) in [
+            ("<feGaussianBlur stdDeviation='0.5'/>", 700.0),
+            ("<feGaussianBlur stdDeviation='5'/>", 700.0),
+            ("<feDropShadow dx='1' dy='1' stdDeviation='1'/>", 700.0),
+            (
+                "<feGaussianBlur in='SourceAlpha' stdDeviation='2'/><feOffset dx='2' dy='2' result='o'/>\
+                 <feFlood flood-color='black' flood-opacity='0.5'/><feComposite in2='o' operator='in'/>\
+                 <feMerge><feMergeNode/><feMergeNode in='SourceGraphic'/></feMerge>",
+                700.0,
+            ),
+            ("<feTurbulence baseFrequency='0.05' numOctaves='4'/>", 700.0),
+            (
+                "<feConvolveMatrix order='3' kernelMatrix='0 -1 0 -1 5 -1 0 -1 0'/>",
+                700.0,
+            ),
+            // A dilation by a CSS pixel of an icon and of a picture.
+            ("<feMorphology operator='dilate' radius='1'/>", 100.0),
+            ("<feMorphology operator='dilate' radius='0.3'/>", 300.0),
+            ("<feMorphology operator='dilate' radius='0.14'/>", 700.0),
+        ] {
+            let (work, scale, fitting) = filter_work(primitives, width);
+            assert_eq!(fitting, scale, "{primitives} at {width}: {work}");
+        }
     }
 }
