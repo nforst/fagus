@@ -1209,6 +1209,8 @@ enum Location {
     Offset(usize),
     /// In an object stream, at an index.
     Compressed(u32, usize),
+    /// Free: deleted, or never used.
+    Free,
 }
 
 /// The most bytes the streams of a file decode to, all together, also without a memory budget:
@@ -1298,18 +1300,31 @@ impl<'a> File<'a> {
             }
             seen.push(position);
             budget::check_time_now();
+            // The section's own entries, free ones too: an object a newer section frees is
+            // gone, whatever older sections say of it.
+            let mut section = BTreeMap::new();
             let trailer = if pdf.get(position..)?.starts_with(b"xref") {
-                table(pdf, position + 4, &mut objects)?
+                table(pdf, position + 4, &mut section)?
             } else {
-                xref_stream(pdf, position, &mut objects, &mut decoding)?
+                xref_stream(pdf, position, &mut section, &mut decoding)?
             };
             let stream = !pdf.get(position..)?.starts_with(b"xref");
             let previous = parse::entry(&trailer, "/Prev").and_then(|value| value.trim().parse().ok());
-            // A hybrid file's table points to a stream with more objects.
+            // A hybrid file's table points to a stream with more objects, which its table may
+            // list as free for readers that know no streams.
             if let Some(hybrid) =
                 parse::entry(&trailer, "/XRefStm").and_then(|value| value.trim().parse().ok())
             {
-                xref_stream(pdf, hybrid, &mut objects, &mut decoding)?;
+                let mut hidden = BTreeMap::new();
+                xref_stream(pdf, hybrid, &mut hidden, &mut decoding)?;
+                for (number, location) in hidden {
+                    if matches!(section.get(&number), None | Some(Location::Free)) {
+                        section.insert(number, location);
+                    }
+                }
+            }
+            for (number, location) in section {
+                objects.entry(number).or_insert(location);
             }
             newest.get_or_insert((trailer, stream));
             match previous {
@@ -1324,7 +1339,7 @@ impl<'a> File<'a> {
             .values()
             .filter_map(|location| match location {
                 Location::Offset(offset) => Some(*offset),
-                Location::Compressed(..) => None,
+                Location::Compressed(..) | Location::Free => None,
             })
             .collect();
         offsets.sort_unstable();
@@ -1341,6 +1356,14 @@ impl<'a> File<'a> {
             size,
             key: None,
         })
+    }
+
+    /// Whether the file has object `number`, not free.
+    fn has(&self, number: u32) -> bool {
+        matches!(
+            self.objects.get(&number),
+            Some(Location::Offset(_) | Location::Compressed(..))
+        )
     }
 
     /// Reads the objects of an encrypted PDF with its file key.
@@ -1425,7 +1448,7 @@ impl<'a> File<'a> {
             .collect();
         while let Some((number, depth, kind, value)) = pending.pop() {
             budget::check_time();
-            if !self.objects.contains_key(&number) {
+            if !self.has(number) {
                 continue;
             }
             if !seen.insert(number) {
@@ -1524,7 +1547,7 @@ impl<'a> File<'a> {
     fn resolve(&self, value: &str) -> Result<Option<String>, String> {
         let value = value.trim();
         match reference(value) {
-            Some(number) if !self.objects.contains_key(&number) => Ok(None),
+            Some(number) if !self.has(number) => Ok(None),
             Some(number) => self.body(number).map(Some),
             None if value == "null" => Ok(None),
             None => Ok(Some(value.to_owned())),
@@ -1569,6 +1592,7 @@ impl<'a> File<'a> {
                 }
                 parse::trim(&self.pdf[object.body]).to_vec()
             }
+            Location::Free => return Err(missing()),
             Location::Compressed(stream, index) => {
                 let stream = self.object_stream(stream).ok_or_else(missing)?;
                 compressed(&stream, number, index).ok_or_else(missing)?
@@ -1700,9 +1724,11 @@ fn table(pdf: &[u8], mut position: usize, objects: &mut BTreeMap<u32, Location>)
             let line = pdf.get(position..position + 18)?;
             let offset: usize = std::str::from_utf8(&line[..10]).ok()?.parse().ok()?;
             let number = object_number(first.checked_add(entry)?)?;
-            if line[17] == b'n' {
-                objects.entry(number).or_insert(Location::Offset(offset));
-            }
+            objects.entry(number).or_insert(if line[17] == b'n' {
+                Location::Offset(offset)
+            } else {
+                Location::Free
+            });
             position = parse::skip_whitespace(pdf, position + 18);
         }
     }
@@ -1773,7 +1799,10 @@ fn xref_stream(
                         .entry(number)
                         .or_insert(Location::Compressed(u32::try_from(second).ok()?, third));
                 }
-                _ => {}
+                // Free, and types a reader does not know (ISO 32000-1, §7.5.8.3): null.
+                _ => {
+                    objects.entry(number).or_insert(Location::Free);
+                }
             }
         }
     }

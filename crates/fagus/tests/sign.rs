@@ -813,6 +813,48 @@ fn counts_the_pages_through_the_page_tree() {
     assert!(error.contains("nested too deeply"), "{error}");
 }
 
+/// `pdf` with an incremental update that frees object `number`.
+fn freed(pdf: &[u8], number: usize) -> Vec<u8> {
+    let previous = {
+        let text = String::from_utf8_lossy(pdf);
+        let at = text.rfind("startxref").expect("startxref");
+        text[at + 9..]
+            .split_whitespace()
+            .next()
+            .expect("offset")
+            .to_owned()
+    };
+    let mut out = pdf.to_vec();
+    let xref = out.len();
+    out.extend(
+        format!(
+            "xref\n{number} 1\n0000000000 00001 f \ntrailer\n<< /Size {} /Root 1 0 R /Prev {previous} >>\n\
+             startxref\n{xref}\n%%EOF\n",
+            number + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn reads_objects_a_newer_update_freed_as_gone() {
+    // The certification an update deleted no longer counts; one it kept does.
+    let certifying = signature_dictionary(Some(1));
+    let certified = handmade(&[
+        "<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 4 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        &certifying,
+    ]);
+    let error = sign_error(sign(&certified, signature()));
+    assert!(error.contains("allow no changes"), "{error}");
+    let pdf = freed(&certified, 4);
+    let signed = sign(&pdf, signature()).expect("signed");
+    assert!(signed.starts_with(&pdf));
+    verified(&signed);
+}
+
 #[test]
 fn signs_encrypted_pdfs_with_one_of_their_passwords() {
     let encryption = Encryption::new().user_password("öffnen").owner_password("ändern");
