@@ -1407,6 +1407,19 @@ impl<'a> File<'a> {
             )?;
             let first: usize = parse::entry(&dictionary, "/First")?.trim().parse().ok()?;
             let pairs = numbers(std::str::from_utf8(data.get(..first)?).ok()?)?;
+            // Numbers and offsets, the offsets in order and inside the data (ISO 32000-1,
+            // §7.5.7): objects that overlap could each stand for nearly all of it.
+            if pairs.len() % 2 != 0
+                || !pairs
+                    .chunks(2)
+                    .map(|pair| pair[1])
+                    .is_sorted_by(|before, after| before < after)
+                || pairs
+                    .last()
+                    .is_some_and(|&last| first.checked_add(last).is_none_or(|end| end > data.len()))
+            {
+                return None;
+            }
             Some(Rc::new(ObjectStream { data, first, pairs }))
         })();
         self.streams.borrow_mut().insert(number, decoded.clone());
@@ -2095,6 +2108,60 @@ mod tests {
         let pdf = with_xref_stream("[1 4 0]", Some("[0 1]"), &[1, 0, 0, 0, 0])
             .replace_bytes(b"/Size 5", b"/Size 4294967295");
         assert!(File::read(&pdf).is_none());
+    }
+
+    /// A file of the object stream 7 of `header` and `objects` (`/First` after the header), with
+    /// objects 5 and 6 in it at the indexes 0 and 1.
+    fn with_object_stream(header: &str, objects: &str) -> (Vec<u8>, usize) {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let stream = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "7 0 obj\n<</Type/ObjStm/N 2/First {}/Length {}>>\nstream\n{header}{objects}\nendstream\nendobj\n",
+                header.len(),
+                header.len() + objects.len()
+            )
+            .as_bytes(),
+        );
+        (pdf, stream)
+    }
+
+    fn file_of_stream(pdf: &[u8], stream: usize) -> File<'_> {
+        let mut objects = BTreeMap::new();
+        objects.insert(7, Location::Offset(stream));
+        objects.insert(5, Location::Compressed(7, 0));
+        objects.insert(6, Location::Compressed(7, 1));
+        File {
+            pdf,
+            objects,
+            offsets: vec![stream],
+            streams: RefCell::new(HashMap::new()),
+            decoding: RefCell::new(Decoding {
+                held: budget::Held::none(budget::Kind::Resources),
+                left: MAX_DECODED,
+            }),
+            trailer: String::new(),
+            start: 0,
+            stream: true,
+            size: 9,
+            key: None,
+        }
+    }
+
+    #[test]
+    fn refuses_object_streams_whose_objects_overlap() {
+        let (pdf, stream) = with_object_stream("5 0 6 8 ", "<</A 1>><</B 2>>");
+        let file = file_of_stream(&pdf, stream);
+        assert_eq!(&*file.body(5).expect("object 5"), "<</A 1>>");
+        assert_eq!(&*file.body(6).expect("object 6"), "<</B 2>>");
+        // Offsets out of order (each object then reaches past the next), the same twice, past
+        // the data, and a number without an offset.
+        for header in ["5 8 6 0 ", "5 0 6 0 ", "5 0 6 99 ", "5 0 6 "] {
+            let (pdf, stream) = with_object_stream(header, "<</A 1>><</B 2>>");
+            let file = file_of_stream(&pdf, stream);
+            assert!(file.body(5).is_err(), "{header}");
+            assert!(file.body(6).is_err(), "{header}");
+        }
     }
 
     #[test]
