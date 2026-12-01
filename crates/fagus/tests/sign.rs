@@ -515,6 +515,105 @@ fn finds_certifications_named_by_indirect_permissions() {
 }
 
 #[test]
+fn respects_certifications_and_locks_however_they_are_written() {
+    // A certified PDF, its signature 6 in the field 4 on the page, and `objects` from 7 on.
+    let certified = |signature: &str, field: &str, objects: &[&str]| {
+        let catalog = "<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 6 0 R >> \
+                       /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>";
+        let mut all = vec![
+            catalog,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [4 0 R] >>",
+            field,
+            "<< >>",
+            signature,
+        ];
+        all.extend_from_slice(objects);
+        handmade(&all)
+    };
+    let field =
+        "<< /FT /Sig /T (Signature1) /V 6 0 R /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>";
+    let sig = |reference: &str| {
+        format!(
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /Reference {reference} \
+             /ByteRange [0 0 0 0] /Contents <00> >>"
+        )
+    };
+    let field_mdp = "<< /Type /SigRef /TransformMethod /FieldMDP \
+                     /TransformParams << /Type /TransformParams /Action /All /V /1.2 >> >>";
+    let doc_mdp = |p: &str| {
+        format!(
+            "<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /Type /TransformParams{p} /V /1.2 >> >>"
+        )
+    };
+    let refused = "allow no changes";
+    let locks = "locks it against changes";
+    let unreadable = "cannot be read";
+    for (pdf, expected) in [
+        // The `DocMDP` reference after one of `FieldMDP`.
+        (
+            certified(&sig(&format!("[{field_mdp} {}]", doc_mdp(" /P 1"))), field, &[]),
+            Some(refused),
+        ),
+        // The references, the reference and its parameters each an object of their own.
+        (
+            certified(
+                &sig("7 0 R"),
+                field,
+                &[
+                    "[8 0 R]",
+                    "<< /Type /SigRef /TransformMethod /DocMDP /TransformParams 9 0 R >>",
+                    "<< /P 1 >>",
+                ],
+            ),
+            Some(refused),
+        ),
+        // A certification without its reference, or with a /P that is none.
+        (certified(&sig("[]"), field, &[]), Some(unreadable)),
+        (
+            certified(&sig(&format!("[{}]", doc_mdp(" /P 7"))), field, &[]),
+            Some(unreadable),
+        ),
+        // Without /P, filling in forms and signing.
+        (certified(&sig(&format!("[{}]", doc_mdp(""))), field, &[]), None),
+        (
+            certified(&sig(&format!("[{field_mdp} {}]", doc_mdp(" /P 2"))), field, &[]),
+            None,
+        ),
+        // PDF 2.0: a signed field that locks the document, by its /Lock or its signature.
+        (
+            certified(
+                &sig(&format!("[{}]", doc_mdp(" /P 3"))),
+                "<< /FT /Sig /T (Signature1) /V 6 0 R /Lock 7 0 R /Type /Annot /Subtype /Widget \
+                 /Rect [0 0 0 0] /P 3 0 R >>",
+                &["<< /Type /SigFieldLock /Action /All /P 1 >>"],
+            ),
+            Some(locks),
+        ),
+        (
+            certified(
+                &sig(&format!(
+                    "[{} << /Type /SigRef /TransformMethod /FieldMDP /TransformParams \
+                     << /Action /All /P 1 >> >>]",
+                    doc_mdp(" /P 2")
+                )),
+                field,
+                &[],
+            ),
+            Some(locks),
+        ),
+    ] {
+        match expected {
+            Some(expected) => {
+                let error = sign_error(sign(&pdf, signature()));
+                assert!(error.contains(expected), "{error}");
+            }
+            None => verified(&sign(&pdf, signature()).expect("signed")),
+        }
+    }
+}
+
+#[test]
 fn signs_encrypted_pdfs_with_one_of_their_passwords() {
     let encryption = Encryption::new().user_password("öffnen").owner_password("ändern");
     let pdf = render(invoice().encrypt(encryption.clone()));

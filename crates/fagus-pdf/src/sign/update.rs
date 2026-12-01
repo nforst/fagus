@@ -285,8 +285,10 @@ pub(crate) fn prepare(
     if fields.certify.is_some() && file.certification(&catalog)?.is_some() {
         return Err("the PDF is certified already".to_owned());
     }
-    if fields.existing && allows_no_changes(file, &catalog)? {
-        return Err("the PDF is certified to allow no changes, so it cannot be signed again".to_owned());
+    if fields.existing
+        && let Some(reason) = locked(file, &catalog, &existing)?
+    {
+        return Err(reason);
     }
 
     let mut new_field_array = None;
@@ -567,39 +569,137 @@ impl std::fmt::Write for TextOut<'_> {
     }
 }
 
-/// Whether the PDF is certified (`/Perms /DocMDP`) to allow no changes at all (`/P 1`).
-fn allows_no_changes(file: &File<'_>, catalog: &str) -> Result<bool, String> {
-    let unreadable = || "the certification of the PDF cannot be read".to_owned();
-    let Some(perms) = parse::entry(catalog, "/Perms").map(str::trim) else {
-        return Ok(false);
+/// Why the PDF allows no more signatures, if it does not: it is certified to allow no changes
+/// (`/Perms/DocMDP` with `/P 1`), or a signature locks it (PDF 2.0: `/P 1` in the `/Lock` of a
+/// signed field or in the `FieldMDP` reference of its signature). A certification or a lock that
+/// cannot be read refuses as well.
+fn locked(file: &File<'_>, catalog: &str, fields: &[FormField]) -> Result<Option<String>, String> {
+    if let Some(signature) = file.certification(catalog)? {
+        // A certification signature names what it allows in its `DocMDP` reference.
+        let permissions =
+            permissions(file, &signature, "/DocMDP")?.ok_or("the certification of the PDF cannot be read")?;
+        if permissions == 1 {
+            return Ok(Some(
+                "the PDF is certified to allow no changes, so it cannot be signed again".to_owned(),
+            ));
+        }
+    }
+    let locks = "a signature of the PDF locks it against changes, so it cannot be signed again";
+    for field in fields.iter().filter(|field| field.signature && field.signed) {
+        budget::check_time();
+        match field
+            .lock
+            .as_deref()
+            .map(|lock| file.resolve(lock))
+            .transpose()?
+            .flatten()
+        {
+            Some(lock) if !lock.starts_with("<<") => {
+                return Err("the lock of a signature field of the PDF cannot be read".to_owned());
+            }
+            Some(lock) if permission(&lock)? == Some(1) => return Ok(Some(locks.to_owned())),
+            _ => {}
+        }
+        let Some(signature) = field
+            .value
+            .as_deref()
+            .map(|value| file.resolve(value))
+            .transpose()?
+            .flatten()
+        else {
+            continue;
+        };
+        if !signature.starts_with("<<") {
+            return Err("a signature of the PDF cannot be read".to_owned());
+        }
+        if permissions(file, &signature, "/FieldMDP")? == Some(1) {
+            return Ok(Some(locks.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// The fewest changes the references of `signature` (`/Reference`, signature reference
+/// dictionaries) with the transform method `method` (`/DocMDP`, `/FieldMDP`) allow, as their
+/// `/P`: `None` if it has none; 2 for one without `/P`, if `method` is `/DocMDP`.
+fn permissions(file: &File<'_>, signature: &str, method: &str) -> Result<Option<u8>, String> {
+    let unreadable = || "the signature references of the PDF cannot be read".to_owned();
+    let Some(references) = parse::entry(signature, "/Reference") else {
+        return Ok(None);
     };
-    let perms = if perms.starts_with("<<") {
-        perms.to_owned()
-    } else {
-        file.dictionary(reference(perms).ok_or_else(unreadable)?)?
+    let Some(references) = file.resolve(references)? else {
+        return Ok(None);
     };
-    let Some(certification) = parse::entry(&perms, "/DocMDP").map(str::trim) else {
-        return Ok(false);
-    };
-    let signature = file.dictionary(reference(certification).ok_or_else(unreadable)?)?;
-    let Some(references) = parse::entry(&signature, "/Reference") else {
-        return Ok(false);
-    };
-    let Some(at) = references.find("/TransformParams") else {
-        return Ok(false);
-    };
-    let parameters = references[at + "/TransformParams".len()..].trim_start();
-    let parameters = if parameters.starts_with("<<") {
-        parameters.to_owned()
-    } else {
-        let mut parts = parameters.split_whitespace();
-        let target = [parts.next(), parts.next(), parts.next()]
-            .map(Option::unwrap_or_default)
-            .join(" ");
-        file.dictionary(reference(target.trim_end_matches([']', '>'])).ok_or_else(unreadable)?)?
-    };
-    // Without `/P`, a certification allows filling forms and signing (2).
-    Ok(parse::entry(&parameters, "/P").is_some_and(|permissions| permissions.trim() == "1"))
+    let mut fewest = None;
+    for item in items(&references).ok_or_else(unreadable)? {
+        budget::check_time();
+        let Some(reference) = file.resolve(item)? else {
+            continue;
+        };
+        if parse::entry(&reference, "/TransformMethod").map(str::trim) != Some(method) {
+            continue;
+        }
+        let parameters = match parse::entry(&reference, "/TransformParams") {
+            Some(parameters) => file.resolve(parameters)?.unwrap_or_default(),
+            None => String::new(),
+        };
+        if !(parameters.is_empty() || parameters.starts_with("<<")) {
+            return Err(unreadable());
+        }
+        let p = match permission(&parameters)? {
+            Some(p) => Some(p),
+            // Without `/P`, a certification allows filling forms and signing.
+            None if method == "/DocMDP" => Some(2),
+            None => None,
+        };
+        fewest = match (fewest, p) {
+            (Some(fewest), Some(p)) => Some(p.min(fewest)),
+            (fewest, p) => fewest.or(p),
+        };
+    }
+    Ok(fewest)
+}
+
+/// `/P` of a dictionary of permissions (transform parameters, a lock), 1 to 3, if it has one.
+fn permission(dictionary: &str) -> Result<Option<u8>, String> {
+    parse::entry(dictionary, "/P")
+        .map(|p| {
+            p.trim()
+                .parse()
+                .ok()
+                .filter(|p| (1..=3).contains(p))
+                .ok_or_else(|| "the permissions of a signature of the PDF cannot be read".to_owned())
+        })
+        .transpose()
+}
+
+/// The dictionaries and references of an array (`[<<…>> 5 0 R]`), each as its text, without
+/// its nulls; `None` if it has anything else.
+fn items(array: &str) -> Option<Vec<&str>> {
+    let inner = array.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let bytes = inner.as_bytes();
+    let mut items = Vec::new();
+    let mut at = parse::skip_whitespace(bytes, 0);
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"<<") {
+            let end = parse::dictionary_end(bytes, at)?;
+            items.push(&inner[at..end]);
+            at = end;
+        } else if bytes[at..].starts_with(b"null") {
+            at += 4;
+        } else {
+            let (_, after) = parse::number_after(bytes, at)?;
+            let (_, after) = parse::number_after(bytes, after)?;
+            let end = parse::skip_whitespace(bytes, after);
+            if bytes.get(end) != Some(&b'R') {
+                return None;
+            }
+            items.push(&inner[at..=end]);
+            at = end + 1;
+        }
+        at = parse::skip_whitespace(bytes, at);
+    }
+    Some(items)
 }
 
 /// A page of the PDF, with what it inherits from the page tree.
@@ -730,6 +830,10 @@ pub(crate) struct FormField {
     pub(crate) signature: bool,
     /// Whether it has a value: for a signature field, whether it is signed.
     pub(crate) signed: bool,
+    /// Its value (`/V`), if it has one: for a signature field, its signature.
+    pub(crate) value: Option<String>,
+    /// The lock of a signature field (`/Lock`), if it has one.
+    pub(crate) lock: Option<String>,
 }
 
 /// How deeply the fields of a form may nest, more than forms do.
@@ -995,6 +1099,8 @@ impl<'a> File<'a> {
                 top: depth == 0,
                 signature,
                 signed: value.is_some(),
+                value,
+                lock: entry("/Lock"),
             });
         }
         Ok(fields)
