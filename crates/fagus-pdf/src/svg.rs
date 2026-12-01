@@ -387,7 +387,10 @@ pub(crate) const SEPARATE_MORPHOLOGY_RADIUS: f32 = 4.0;
 /// hundredth of a pixel the other way, as usvg takes no radius for one of a unit), so that
 /// resvg, which takes the extremes of all pixels around each one, takes time growing with the
 /// radius rather than its square. That moves the edges of the result by a pixel of resvg's
-/// (the third of a CSS pixel) up and to the left.
+/// (the third of a CSS pixel) up and to the left: resvg's windows are an even number of pixels
+/// wide, one more to the left and up than to the right and down, so two of them reach a pixel
+/// farther than one. Elements written with an end tag (`<feMorphology …></feMorphology>`, as an
+/// inline SVG is) are separated as those that close themselves.
 pub(crate) fn drawn_morphology(data: &[u8], scale: f32) -> std::borrow::Cow<'_, [u8]> {
     let Ok(text) = std::str::from_utf8(data) else {
         return std::borrow::Cow::Borrowed(data);
@@ -431,16 +434,22 @@ pub(crate) fn drawn_morphology(data: &[u8], scale: f32) -> std::borrow::Cow<'_, 
         }
         let capped = x > max || y > max;
         let (x, y) = (x.min(max), y.min(max));
-        let self_closing = tag.ends_with('/');
-        let separated = x.max(y) > separate && self_closing;
+        // Where the element ends: after its tag where it closes itself, or after its end tag
+        // where nothing but white space comes between (as an inline SVG is written).
+        let end = if tag.ends_with('/') {
+            Some(from)
+        } else {
+            empty_element_end(text, from, "feMorphology")
+        };
+        let separated = x.max(y) > separate && end.is_some();
         if !capped && !separated {
             continue;
         }
         let result = result.get_or_insert_with(|| String::with_capacity(text.len() + 256));
         result.push_str(&text[copied..start]);
-        if separated {
+        if let Some(end) = end.filter(|_| separated) {
             // Across, then down, into the result of the filter.
-            let tag = &tag[..tag.len() - 1];
+            let tag = tag.strip_suffix('/').unwrap_or(tag);
             let named = format!("fagus-morphology-{passes}");
             passes += 1;
             let across = with_attribute(
@@ -451,6 +460,7 @@ pub(crate) fn drawn_morphology(data: &[u8], scale: f32) -> std::borrow::Cow<'_, 
             let mut down = with_attribute(tag, "radius", &format!("{thin} {y}"));
             down = with_attribute(&down, "in", &named);
             let _ = write!(result, "<{across}/><{down}/>");
+            from = end;
         } else {
             let _ = write!(result, "<{}>", with_attribute(tag, "radius", &format!("{x} {y}")));
         }
@@ -463,6 +473,18 @@ pub(crate) fn drawn_morphology(data: &[u8], scale: f32) -> std::borrow::Cow<'_, 
         }
         None => std::borrow::Cow::Borrowed(data),
     }
+}
+
+/// Where an element `name` whose start tag ends before `from` in `text` ends, where its end tag
+/// follows with nothing but white space before it.
+fn empty_element_end(text: &str, from: usize, name: &str) -> Option<usize> {
+    let space = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let after = text[from..]
+        .trim_start_matches(space)
+        .strip_prefix("</")?
+        .strip_prefix(name)?;
+    let closed = after.trim_start_matches(space).strip_prefix('>')?;
+    Some(text.len() - closed.len())
 }
 
 /// A start tag (without `<` and `>`) with attribute `name` set to `value`.
@@ -2171,6 +2193,126 @@ mod tests {
             drawn_morphology(&[0xff, 0xfe], 1.0),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn separates_morphology_written_with_an_end_tag() {
+        // As an inline SVG is written, with white space before its end tag and the attributes in
+        // any order: the same as the element that closes itself.
+        let closing = drawn_morphology(b"<feMorphology radius='5' operator='erode'/>", 1.0).into_owned();
+        assert_ne!(closing, b"<feMorphology radius='5' operator='erode'/>");
+        for written in [
+            "<feMorphology radius='5' operator='erode'></feMorphology>",
+            "<feMorphology radius='5' operator='erode'>\n  </feMorphology >",
+        ] {
+            assert_eq!(
+                drawn_morphology(written.as_bytes(), 1.0),
+                &closing[..],
+                "{written}"
+            );
+        }
+        let reordered = drawn_morphology(b"<feMorphology operator='erode' radius='5'></feMorphology>", 1.0);
+        assert_eq!(
+            std::str::from_utf8(&reordered).unwrap(),
+            "<feMorphology operator='erode' radius=\"5 0.01\" result=\"fagus-morphology-0\"/>\
+             <feMorphology operator='erode' radius=\"0.01 5\" in=\"fagus-morphology-0\"/>"
+        );
+        // What follows stays, and an element with content is left as it is.
+        assert_eq!(
+            drawn_morphology(b"<feMorphology radius='5'></feMorphology><feFlood/>", 1.0),
+            &drawn_morphology(b"<feMorphology radius='5'/><feFlood/>", 1.0)[..]
+        );
+        assert!(matches!(
+            drawn_morphology(b"<feMorphology radius='5'><desc/></feMorphology>", 1.0),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // Radii that usvg reads as others (none or a zero as one, a negative one as the default,
+        // three numbers as none) are left to it.
+        for radius in ["0", "-5", "5 0", "0 5", "5 -1", "", "x", "1 2 3"] {
+            for written in [
+                format!("<feMorphology radius='{radius}'/>"),
+                format!("<feMorphology radius='{radius}'></feMorphology>"),
+            ] {
+                assert!(
+                    matches!(
+                        drawn_morphology(written.as_bytes(), 1.0),
+                        std::borrow::Cow::Borrowed(_)
+                    ),
+                    "{written}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn separated_morphology_reaches_a_pixel_farther_up_and_left() {
+        // resvg's window of a radius `r` takes the pixels from `ceil(r)` to the left to
+        // `ceil(r) - 1` to the right (and up and down alike), and the separated passes one more
+        // to the left and up: their windows of the thin way are two pixels.
+        fn pixels(filter: &str) -> tiny_skia::Pixmap {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+                 <filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='40' height='40' \
+                 color-interpolation-filters='sRGB'>{filter}</filter><g {}>\
+                 <rect x='12' y='15' width='7' height='3' fill='red'/>\
+                 <rect x='20' y='4' width='1' height='30' fill='blue' fill-opacity='0.5'/>\
+                 <rect x='3' y='3' width='34' height='34' fill='none' stroke='green' stroke-width='9.3'/>\
+                 </g></svg>",
+                if filter.is_empty() { "" } else { "filter='url(#f)'" }
+            );
+            let tree = Tree::from_str(&svg, &Options::default()).unwrap();
+            let mut pixmap = tiny_skia::Pixmap::new(40, 40).unwrap();
+            resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+            pixmap
+        }
+        // The extremes of the source's pixels from `left` to `right` and `up` to `down` around
+        // each pixel, of those in the image.
+        fn extremes(
+            source: &tiny_skia::Pixmap,
+            dilate: bool,
+            (left, right): (i32, i32),
+            (up, down): (i32, i32),
+        ) -> Vec<u8> {
+            let data = source.data();
+            let mut result = Vec::with_capacity(data.len());
+            for y in 0..40_i32 {
+                for x in 0..40_i32 {
+                    for channel in 0..4 {
+                        let values =
+                            (y - up..=y + down)
+                                .filter(|row| (0..40).contains(row))
+                                .flat_map(|row| {
+                                    (x - left..=x + right)
+                                        .filter(|column| (0..40).contains(column))
+                                        .map(move |column| data[((row * 40 + column) * 4 + channel) as usize])
+                                });
+                        result.push(if dilate { values.max() } else { values.min() }.unwrap());
+                    }
+                }
+            }
+            result
+        }
+        let source = pixels("");
+        for operator in ["dilate", "erode"] {
+            for (x, y) in [(5.0_f32, 5.0_f32), (5.0, 2.5), (1.5, 7.2)] {
+                let one = format!("<feMorphology operator='{operator}' radius='{x} {y}'/>");
+                let separated = drawn_morphology(one.as_bytes(), 1.0);
+                let separated = std::str::from_utf8(&separated).unwrap();
+                assert!(separated.contains("fagus-morphology-0"), "{separated}");
+                let (across, down) = (x.ceil() as i32, y.ceil() as i32);
+                let dilate = operator == "dilate";
+                assert_eq!(
+                    pixels(&one).data(),
+                    extremes(&source, dilate, (across, across - 1), (down, down - 1)),
+                    "{one}"
+                );
+                assert_eq!(
+                    pixels(separated).data(),
+                    extremes(&source, dilate, (across + 1, across - 1), (down + 1, down - 1)),
+                    "{separated}"
+                );
+            }
+        }
     }
 
     #[test]
