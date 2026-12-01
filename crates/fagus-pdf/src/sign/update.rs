@@ -1213,15 +1213,127 @@ fn stream(
     let start = parse::skip_whitespace(pdf, object.body.start);
     let end = parse::dictionary_end(pdf, start)?;
     let dictionary = std::str::from_utf8(&pdf[start..end]).ok()?.to_owned();
-    if parse::entry(&dictionary, "/DecodeParms").is_some() {
-        return None;
-    }
-    let data = match parse::entry(&dictionary, "/Filter").map(str::trim) {
-        None => data.to_vec(),
-        Some("/FlateDecode" | "[/FlateDecode]") => inflate(data, decoding)?,
+    // No filter, or Flate alone (also as an array of one), with or without a predictor.
+    let filter = parse::entry(&dictionary, "/Filter").map(|filter| {
+        let filter = filter.trim();
+        filter
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(filter)
+            .trim()
+    });
+    let data = match filter {
+        None | Some("") => {
+            decoding.held.add(data.len() as u64);
+            data.to_vec()
+        }
+        Some("/FlateDecode") => {
+            let mut data = inflate(data, decoding)?;
+            let parameters = parameters(&dictionary)?;
+            if !parameters.is_empty() {
+                unpredict(&mut data, parameters)?;
+            }
+            data
+        }
         Some(_) => return None,
     };
     Some((dictionary, data))
+}
+
+/// The parameters of the one filter of a stream (`/DecodeParms`), a dictionary: empty for none,
+/// `None` if they cannot be read.
+fn parameters(dictionary: &str) -> Option<&str> {
+    let Some(value) = parse::entry(dictionary, "/DecodeParms").map(str::trim) else {
+        return Some("");
+    };
+    let value = value
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .map_or(value, str::trim);
+    if value.is_empty() || value == "null" {
+        return Some("");
+    }
+    // A dictionary, and only one.
+    (value.starts_with("<<") && parse::dictionary_end(value.as_bytes(), 0) == Some(value.len()))
+        .then_some(value)
+}
+
+/// Undoes the predictor of Flate's `parameters` (ISO 32000-1, §7.4.4.4) on `data`, as cross-
+/// reference streams and object streams use them: PNG predictors (10 and up) and TIFF predictor
+/// 2 of 8-bit components. `None` for others, or parameters that cannot be read.
+fn unpredict(data: &mut Vec<u8>, parameters: &str) -> Option<()> {
+    let value = |key: &str, default: usize| -> Option<usize> {
+        parse::entry(parameters, key).map_or(Some(default), |value| value.trim().parse().ok())
+    };
+    let predictor = value("/Predictor", 1)?;
+    let colors = value("/Colors", 1)?;
+    let bits = value("/BitsPerComponent", 8)?;
+    let columns = value("/Columns", 1)?;
+    if predictor == 1 {
+        return Some(());
+    }
+    if colors == 0 || columns == 0 || ![1, 2, 4, 8, 16].contains(&bits) {
+        return None;
+    }
+    let row = colors.checked_mul(bits)?.checked_mul(columns)?.div_ceil(8);
+    match predictor {
+        2 => {
+            // Each component the difference to the one of the pixel before.
+            if bits != 8 {
+                return None;
+            }
+            for row in data.chunks_mut(row) {
+                for at in colors..row.len() {
+                    row[at] = row[at].wrapping_add(row[at - colors]);
+                }
+            }
+        }
+        10.. => {
+            // Each row after a byte that names its filter, against the row decoded before. The
+            // rows are decoded into the same data, each one byte further to the front.
+            let pixel = (colors * bits / 8).max(1);
+            let rows = data.len() / (row + 1);
+            for index in 0..rows {
+                let (input, output) = (index * (row + 1), index * row);
+                let filter = data[input];
+                for at in 0..row {
+                    let raw = data[input + 1 + at];
+                    let left = if at >= pixel { data[output + at - pixel] } else { 0 };
+                    let up = if index > 0 { data[output - row + at] } else { 0 };
+                    let up_left = if index > 0 && at >= pixel {
+                        data[output - row + at - pixel]
+                    } else {
+                        0
+                    };
+                    data[output + at] = match filter {
+                        0 => raw,
+                        1 => raw.wrapping_add(left),
+                        2 => raw.wrapping_add(up),
+                        3 => raw.wrapping_add(left.midpoint(up)),
+                        4 => raw.wrapping_add(paeth(left, up, up_left)),
+                        _ => return None,
+                    };
+                }
+            }
+            data.truncate(rows * row);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The predictor of PNG's Paeth filter: of the bytes to the left, above and above left, the one
+/// closest to their sum less the one above left.
+fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
+    let estimate = i16::from(left) + i16::from(up) - i16::from(up_left);
+    let distance = |byte: u8| (estimate - i16::from(byte)).abs();
+    if distance(left) <= distance(up) && distance(left) <= distance(up_left) {
+        left
+    } else if distance(up) <= distance(up_left) {
+        up
+    } else {
+        up_left
+    }
 }
 
 /// Object `number`, at `index` of the object stream `stream`.
@@ -1386,6 +1498,110 @@ mod tests {
         assert!(file.body(6).is_err());
         // An object stream that holds another object at that index.
         assert!(file.body(8).is_err());
+    }
+
+    /// `rows` of `pixel` bytes a pixel encoded with PNG's filters, the filter of each row by its
+    /// index (None, Sub, Up, Average, Paeth, None, …), as an encoder writes them.
+    fn png(rows: &[Vec<u8>], pixel: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let filter = (index % 5) as u8;
+            out.push(filter);
+            for at in 0..row.len() {
+                let left = if at >= pixel { row[at - pixel] } else { 0 };
+                let up = if index > 0 { rows[index - 1][at] } else { 0 };
+                let up_left = if index > 0 && at >= pixel {
+                    rows[index - 1][at - pixel]
+                } else {
+                    0
+                };
+                out.push(row[at].wrapping_sub(match filter {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => left.midpoint(up),
+                    _ => paeth(left, up, up_left),
+                }));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn undoes_the_predictors_of_flate() {
+        // Rows of a cross-reference stream (`/W[1 4 2]`), with each of PNG's filters.
+        let rows: Vec<Vec<u8>> = (0_u8..12)
+            .map(|index| vec![1, 0, index, 200 - index * 7, index.wrapping_mul(31), 0, index])
+            .collect();
+        let mut data = png(&rows, 1);
+        unpredict(&mut data, "<</Predictor 12/Columns 7>>").expect("decoded");
+        assert_eq!(data, rows.concat());
+        // Pixels of three bytes, and a row cut short at the end, which is left out.
+        let pixels: Vec<Vec<u8>> = rows.iter().map(|row| row[..6].to_vec()).collect();
+        let mut data = png(&pixels, 3);
+        data.extend_from_slice(&[2, 1, 2]);
+        unpredict(
+            &mut data,
+            "<< /Predictor 15 /Colors 3 /Columns 2 /BitsPerComponent 8 >>",
+        )
+        .expect("decoded");
+        assert_eq!(data, pixels.concat());
+        // TIFF's: each byte the difference to the one of the pixel before.
+        let mut data = vec![1, 2, 1, 1, 5, 0, 250, 10];
+        unpredict(&mut data, "<</Predictor 2/Colors 2/Columns 2>>").expect("decoded");
+        assert_eq!(data, [1, 2, 2, 3, 5, 0, 255, 10]);
+        // Unknown predictors, filters and parameters.
+        assert!(unpredict(&mut vec![0; 8], "<</Predictor 3>>").is_none());
+        assert!(unpredict(&mut vec![5, 0], "<</Predictor 12/Columns 1>>").is_none());
+        assert!(unpredict(&mut vec![0; 8], "<</Predictor 12/Columns 0>>").is_none());
+        assert!(unpredict(&mut vec![0; 8], "<</Predictor 2/BitsPerComponent 4>>").is_none());
+        assert_eq!(parameters("<</Filter/FlateDecode>>"), Some(""));
+        assert_eq!(parameters("<</DecodeParms[ null ]>>"), Some(""));
+        assert_eq!(
+            parameters("<</DecodeParms[<</Columns 5>>]>>"),
+            Some("<</Columns 5>>")
+        );
+        assert_eq!(parameters("<</DecodeParms 7 0 R>>"), None);
+        assert_eq!(parameters("<</DecodeParms[<<>> <<>>]>>"), None);
+    }
+
+    #[test]
+    fn reads_cross_reference_streams_with_a_predictor() {
+        use std::io::Write as _;
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut rows = vec![vec![0; 7]];
+        for (number, body) in [
+            (1, "<</Type/Catalog/Pages 2 0 R>>"),
+            (2, "<</Type/Pages/Kids[3 0 R]/Count 1>>"),
+            (3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>"),
+        ] {
+            let mut row = vec![1];
+            row.extend_from_slice(&u32::try_from(pdf.len()).expect("offset").to_be_bytes());
+            row.extend_from_slice(&[0, 0]);
+            rows.push(row);
+            pdf.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let xref = pdf.len();
+        let mut row = vec![1];
+        row.extend_from_slice(&u32::try_from(xref).expect("offset").to_be_bytes());
+        row.extend_from_slice(&[0, 0]);
+        rows.push(row);
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&png(&rows, 1)).expect("written");
+        let data = encoder.finish().expect("written");
+        pdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<</Type/XRef/Size 5/W[1 4 2]/Root 1 0 R/Filter [ /FlateDecode ]\
+                 /DecodeParms<</Columns 7/Predictor 12>>/Length {}>>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&data);
+        pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        let file = File::read(&pdf).expect("readable");
+        assert_eq!(file.catalog().expect("catalog"), "<</Type/Catalog/Pages 2 0 R>>");
+        assert_eq!(page_count(&file), Ok(1));
     }
 
     trait ReplaceBytes {

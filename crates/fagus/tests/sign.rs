@@ -276,6 +276,40 @@ fn signs_pdfs_other_programs_wrote_and_keeps_their_form() {
 }
 
 #[test]
+fn signs_pdfs_qpdf_wrote_with_object_streams() {
+    // qpdf compresses its cross-reference streams with a PNG predictor, as Acrobat does.
+    let input = Temporary::new(&sign(&render(invoice()), signature()).expect("signed"));
+    let output = Temporary::new(b"");
+    let Ok(status) = Command::new("qpdf")
+        .args(["--object-streams=generate", "--deterministic-id"])
+        .arg(&input.0)
+        .arg(&output.0)
+        .status()
+    else {
+        eprintln!("qpdf is not installed; PDFs with its object streams are not signed");
+        return;
+    };
+    assert!(status.success());
+    let pdf = std::fs::read(&output.0).expect("written");
+    assert!(
+        String::from_utf8_lossy(&pdf).contains("/Predictor 12"),
+        "qpdf wrote a predictor"
+    );
+    let output = Sign::new(pdf.clone(), signature())
+        .time(CREATED)
+        .write()
+        .expect("signed");
+    assert!(output.pdf.starts_with(&pdf));
+    assert_eq!(output.pages, 1);
+    verified(&output.pdf);
+    qpdf_check(&output.pdf);
+    // qpdf keeps the field of the first signature in an object stream (its rewrite broke the
+    // signature itself): the new one is the second field.
+    let update = String::from_utf8_lossy(&output.pdf[pdf.len()..]).into_owned();
+    assert!(update.contains("/T(Signature2)"), "{update}");
+}
+
+#[test]
 fn reads_each_object_stream_once() {
     use std::fmt::Write as _;
     // 20,000 fields in one object stream: each read on its own, the stream was decoded for each.
