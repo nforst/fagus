@@ -597,7 +597,10 @@ fn sign_inner(
     existing: bool,
 ) -> Result<Inner, String> {
     // The PDF is read once for the signature; the updates after it read the file they extend.
-    let mut file = update::File::read(pdf).ok_or("the PDF's cross-reference sections could not be read")?;
+    // What the streams of every file the signing reads may decode to, all together.
+    let allowance = update::allowance();
+    let mut file = update::File::read_within(pdf, &allowance)
+        .ok_or("the PDF's cross-reference sections could not be read")?;
     let mut encryptor = match (file.encryption()?, encryption) {
         (None, _) => None,
         (Some(dictionary), Some(encryption)) => Some(Encryptor::unlocked(&dictionary, encryption)?),
@@ -738,10 +741,12 @@ fn sign_inner(
             let token_certificates = token.map(revocation::token_certificates).unwrap_or_default();
             let pdf = long_term(
                 prepared.pdf,
+                prepared.held,
                 signature,
                 &chain,
                 token_certificates,
                 encryptor.as_mut(),
+                &allowance,
             )?;
             return Ok(Inner {
                 pdf,
@@ -759,10 +764,13 @@ fn sign_inner(
 /// data (`PAdES` B-LT) and an archive timestamp after it (B-LTA), if the signature asks for them.
 fn long_term(
     mut pdf: Vec<u8>,
+    // The memory of `pdf`, charged to the budget while it lives.
+    mut pdf_held: fagus_dom::budget::Held,
     signature: &Signature,
     chain: &[Certificate],
     token_certificates: Vec<Certificate>,
     mut encryptor: Option<&mut Encryptor>,
+    allowance: &update::Allowance,
 ) -> Result<Vec<u8>, String> {
     if let Some(source) = &signature.revocation {
         let mut certificates: Vec<Certificate> = Vec::new();
@@ -785,7 +793,11 @@ fn long_term(
                 revocation::sort(answer, &mut validation)?;
             }
         }
-        pdf = update::add_validation(&pdf, &validation, encryptor.as_deref_mut())?;
+        let (validated, held) =
+            update::add_validation(&pdf, &validation, encryptor.as_deref_mut(), allowance)?;
+        pdf = validated;
+        // The copy before is gone, and so is its charge.
+        drop(std::mem::replace(&mut pdf_held, held));
     }
     if signature.archive {
         let timestamper = signature
@@ -801,7 +813,7 @@ fn long_term(
             existing: false,
         };
         let mut room = TIMESTAMP_ROOM;
-        let file = update::open(&pdf, encryptor.as_deref())?;
+        let file = update::open(&pdf, encryptor.as_deref(), allowance)?;
         for _ in 0..2 {
             let mut prepared = update::prepare(&file, &fields, room, encryptor.as_deref_mut())?;
             let mut hasher = Sha256::new();
@@ -1091,6 +1103,47 @@ mod tests {
             .pdf;
         assert!(twice.starts_with(&signed));
         verify(&twice);
+    }
+
+    #[test]
+    fn charges_the_copies_of_the_pdf_to_the_budget() {
+        // A PDF of 1 MB, nearly all of it a stream the signing does not read.
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        let padding = vec![b'0'; 1 << 20];
+        for object in [
+            &b"<</Type/Catalog/Pages 2 0 R>>"[..],
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<<>>>>",
+            &[b"<</Length 1048576>>\nstream\n", &padding[..], b"\nendstream"].concat(),
+        ] {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", offsets.len()).as_bytes());
+            pdf.extend_from_slice(object);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f\r\n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n\r\n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let budget = fagus_dom::budget::Budget::new(None, None, std::time::Instant::now());
+        let signed = fagus_dom::budget::run(Arc::clone(&budget), || {
+            sign_existing(&pdf, &pkcs12("rsa.p12"), TIME, None)
+        })
+        .expect("within the budget")
+        .expect("signed");
+        // The PDF given and its copy with the signature, at once.
+        assert!(
+            budget.peak() >= (pdf.len() + signed.pdf.len()) as u64,
+            "{} of {} and {}",
+            budget.peak(),
+            pdf.len(),
+            signed.pdf.len()
+        );
     }
 
     #[test]

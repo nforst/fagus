@@ -9,7 +9,7 @@
 //! In an encrypted PDF, the update's strings and streams are encrypted with the file's key, as
 //! the objects before them are, except the signature itself (ISO 32000-2, §7.6.2).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Read as _;
@@ -64,6 +64,8 @@ pub(crate) struct Area {
 /// The PDF with the update appended and room for the signature.
 pub(crate) struct Prepared {
     pub(crate) pdf: Vec<u8>,
+    /// The memory of `pdf`, charged to the budget while it lives.
+    pub(crate) held: budget::Held,
     /// The hexadecimal string that will hold the signature, from `<` to `>`.
     pub(crate) contents: Range<usize>,
 }
@@ -169,7 +171,7 @@ impl Revision<'_, '_> {
     }
 
     /// The file with the update appended, and where each of its objects starts.
-    fn write(mut self) -> Result<(Vec<u8>, BTreeMap<u32, usize>), String> {
+    fn write(mut self) -> Result<Written, String> {
         let file = self.file;
         // The file is copied: one more of it must fit into the memory budget.
         budget::ensure_room(budget::Kind::Resources, file.pdf.len() as u64);
@@ -241,13 +243,32 @@ impl Revision<'_, '_> {
             write!(TextOut(&mut out), "trailer\n<</Size {}{trailer}>>\n", self.next).map_err(|_| "write")?;
         }
         write!(TextOut(&mut out), "startxref\n{xref}\n%%EOF\n").map_err(|_| "write")?;
-        Ok((out, offsets))
+        // The copy counts against the budget while it lives.
+        let held = budget::hold(budget::Kind::Resources, out.len() as u64);
+        Ok(Written {
+            pdf: out,
+            offsets,
+            held,
+        })
     }
 }
 
-/// Reads `pdf` for an update, with the file key of an encrypted one.
-pub(crate) fn open<'a>(pdf: &'a [u8], encryptor: Option<&Encryptor>) -> Result<File<'a>, String> {
-    let mut file = File::read(pdf).ok_or("the PDF's cross-reference sections could not be read")?;
+/// The file with an update appended, where each object of the update starts, and the memory of
+/// the file, charged to the budget while it lives.
+struct Written {
+    pdf: Vec<u8>,
+    offsets: BTreeMap<u32, usize>,
+    held: budget::Held,
+}
+
+/// Reads `pdf` for an update, with the file key of an encrypted one, within `allowance`.
+pub(crate) fn open<'a>(
+    pdf: &'a [u8],
+    encryptor: Option<&Encryptor>,
+    allowance: &Allowance,
+) -> Result<File<'a>, String> {
+    let mut file =
+        File::read_within(pdf, allowance).ok_or("the PDF's cross-reference sections could not be read")?;
     if file.encryption()?.is_some() {
         let encryptor = encryptor.ok_or("the PDF is encrypted, and its password was not given")?;
         file.key = Some(*encryptor.key());
@@ -480,7 +501,11 @@ pub(crate) fn prepare(
     let at = body.rfind("/Contents<").ok_or("contents")? + "/Contents".len();
     revision.objects.insert(signature, body.into_bytes());
 
-    let (mut out, offsets) = revision.write()?;
+    let Written {
+        pdf: mut out,
+        offsets,
+        held,
+    } = revision.write()?;
     let start = offsets[&signature] + format!("{signature} 0 obj\n").len() + at;
     let contents = start..start + room * 2 + 2;
     let range = format!(
@@ -494,7 +519,11 @@ pub(crate) fn prepare(
     }
     let at = parse::rfind(&out[..contents.start], placeholder.as_bytes()).ok_or("byte range")?;
     out[at..at + range.len()].copy_from_slice(range.as_bytes());
-    Ok(Prepared { pdf: out, contents })
+    Ok(Prepared {
+        pdf: out,
+        held,
+        contents,
+    })
 }
 
 /// How deeply the number tree of the structure's parents is walked to its last key.
@@ -791,8 +820,9 @@ pub(crate) fn add_validation(
     pdf: &[u8],
     validation: &Validation,
     mut encryptor: Option<&mut Encryptor>,
-) -> Result<Vec<u8>, String> {
-    let file = open(pdf, encryptor.as_deref())?;
+    allowance: &Allowance,
+) -> Result<(Vec<u8>, budget::Held), String> {
+    let file = open(pdf, encryptor.as_deref(), allowance)?;
     let root = file.root()?;
     let catalog = file.dictionary(root)?.to_string();
     let mut revision = Revision {
@@ -852,7 +882,8 @@ pub(crate) fn add_validation(
     if changed != catalog {
         revision.set(root, &changed, false, &mut encryptor)?;
     }
-    Ok(revision.write()?.0)
+    let written = revision.write()?;
+    Ok((written.pdf, written.held))
 }
 
 /// Data compressed with Flate.
@@ -1246,16 +1277,24 @@ enum Location {
     Free,
 }
 
-/// The most bytes the streams of a file decode to, all together, also without a memory budget:
-/// cross-reference streams of more objects than PDF readers handle, and the object streams read
-/// for a signature.
+/// The most bytes the streams read for a signing decode to, all together and in every file it
+/// reads (the PDF, and the PDF with each update), also without a memory budget: cross-reference
+/// streams of more objects than PDF readers handle, and the object streams read for a signature.
 const MAX_DECODED: u64 = 1 << 30;
 
-/// What the streams of a file may still decode to: what is left of [`MAX_DECODED`], and the
-/// memory they hold, charged to the budget while the file is read.
+/// What is left of [`MAX_DECODED`] for a signing, shared by the files it reads.
+pub(crate) type Allowance = Rc<Cell<u64>>;
+
+/// The whole of [`MAX_DECODED`], for a new signing.
+pub(crate) fn allowance() -> Allowance {
+    Rc::new(Cell::new(MAX_DECODED))
+}
+
+/// What the streams of a file may still decode to, and the memory they hold, charged to the
+/// budget while the file is read.
 struct Decoding {
     held: budget::Held,
-    left: u64,
+    left: Allowance,
 }
 
 /// `data` decompressed with Flate, within what `decoding` has left and the room of the memory
@@ -1270,7 +1309,7 @@ fn inflate(data: &[u8], decoding: &mut Decoding) -> Option<Vec<u8>> {
         if read == 0 {
             return Some(out);
         }
-        decoding.left = decoding.left.checked_sub(read as u64)?;
+        decoding.left.set(decoding.left.get().checked_sub(read as u64)?);
         if out.len() + read > out.capacity() {
             let more = out.capacity().max(piece.len());
             budget::ensure_room(budget::Kind::Resources, more as u64);
@@ -1316,7 +1355,15 @@ pub(crate) struct File<'a> {
 }
 
 impl<'a> File<'a> {
+    /// Reads `pdf` through its cross-reference sections, with [`MAX_DECODED`] of its own.
+    #[cfg(test)]
     pub(crate) fn read(pdf: &'a [u8]) -> Option<Self> {
+        Self::read_within(pdf, &allowance())
+    }
+
+    /// Reads `pdf` through its cross-reference sections, its streams decoding to what is left
+    /// of `allowance`.
+    pub(crate) fn read_within(pdf: &'a [u8], allowance: &Allowance) -> Option<Self> {
         let startxref = parse::rfind(pdf, b"startxref")?;
         let start = parse::number_after(pdf, startxref + 9)?.0;
         let mut objects = BTreeMap::new();
@@ -1325,7 +1372,7 @@ impl<'a> File<'a> {
         let mut seen = Vec::new();
         let mut decoding = Decoding {
             held: budget::hold(budget::Kind::Resources, 0),
-            left: MAX_DECODED,
+            left: Rc::clone(allowance),
         };
         // Sections back through `/Prev`, newest first; the newest location of an object wins.
         for _ in 0..64 {
@@ -2207,7 +2254,7 @@ mod tests {
             bodies: RefCell::new(HashMap::new()),
             decoding: RefCell::new(Decoding {
                 held: budget::Held::none(budget::Kind::Resources),
-                left: MAX_DECODED,
+                left: allowance(),
             }),
             trailer: String::new(),
             start: 0,
@@ -2259,7 +2306,7 @@ mod tests {
             bodies: RefCell::new(HashMap::new()),
             decoding: RefCell::new(Decoding {
                 held: budget::Held::none(budget::Kind::Resources),
-                left: MAX_DECODED,
+                left: allowance(),
             }),
             trailer: String::new(),
             start: 0,
@@ -2378,6 +2425,45 @@ mod tests {
             "<</Type/Catalog/Pages 2 0 R>>"
         );
         assert_eq!(page_count(&file), Ok(1));
+    }
+
+    #[test]
+    fn decodes_within_one_allowance_for_every_file_a_signing_reads() {
+        use std::io::Write as _;
+        // A cross-reference stream of 35 bytes, compressed.
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut rows = vec![0_u8; 7];
+        for (number, body) in [
+            (1, "<</Type/Catalog/Pages 2 0 R>>"),
+            (2, "<</Type/Pages/Kids[3 0 R]/Count 1>>"),
+            (3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>"),
+        ] {
+            rows.push(1);
+            rows.extend_from_slice(&u32::try_from(pdf.len()).expect("offset").to_be_bytes());
+            rows.extend_from_slice(&[0, 0]);
+            pdf.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let xref = pdf.len();
+        rows.push(1);
+        rows.extend_from_slice(&u32::try_from(xref).expect("offset").to_be_bytes());
+        rows.extend_from_slice(&[0, 0]);
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&rows).expect("written");
+        let data = encoder.finish().expect("written");
+        pdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<</Type/XRef/Size 5/W[1 4 2]/Root 1 0 R/Filter/FlateDecode/Length {}>>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&data);
+        pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        // Room for the stream once, not twice: the second file of the signing cannot be read.
+        let allowance: Allowance = Rc::new(Cell::new(50));
+        assert!(File::read_within(&pdf, &allowance).is_some());
+        assert_eq!(allowance.get(), 15);
+        assert!(File::read_within(&pdf, &allowance).is_none());
     }
 
     trait ReplaceBytes {
