@@ -564,10 +564,23 @@ fn finds_the_signatures_of_fields_inside_other_fields() {
     assert!(update.contains("/Fields[4 0 R 8 0 R]"), "{update}");
     verified(&output);
 
-    // A field among its own kids.
+    // A field among its own kids, and a kid in /Fields too: each counts once.
     let pdf = with_form("[4 0 R]", "[]", &["<< /T (a) /FT /Tx /Kids [4 0 R] >>"]);
-    let error = sign_error(sign(&pdf, signature()));
-    assert!(error.contains("the form's fields cannot be read"), "{error}");
+    verified(&sign(&pdf, signature()).expect("signed"));
+    let pdf = with_form(
+        "[4 0 R 5 0 R]",
+        "[5 0 R]",
+        &[
+            "<< /T (Zahlung) /FT /Btn /Ff 49152 /V /Karte /Kids [5 0 R] >>",
+            "<< /Parent 4 0 R /Type /Annot /Subtype /Widget /Rect [10 10 30 30] /P 3 0 R /AS /Karte >>",
+        ],
+    );
+    let output = Sign::new(pdf.clone(), signature())
+        .time(CREATED)
+        .write()
+        .expect("signed");
+    assert!(output.forms);
+    verified(&output.pdf);
 }
 
 #[test]

@@ -1476,11 +1476,10 @@ impl<'a> File<'a> {
             if !self.has(number) {
                 continue;
             }
+            // A field reached again (listed in /Fields and among its parent's kids, as files
+            // have it, or in a loop) counts once.
             if !seen.insert(number) {
-                return Err(
-                    "the form's fields cannot be read: a field is a kid of itself or of two fields"
-                        .to_owned(),
-                );
+                continue;
             }
             if depth > MAX_FIELD_DEPTH {
                 return Err("the form's fields are nested too deeply".to_owned());
