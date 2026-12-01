@@ -746,8 +746,14 @@ impl<'a> File<'a> {
         let mut objects = BTreeMap::new();
         let mut position = start;
         let mut newest: Option<(String, bool)> = None;
+        let mut seen = Vec::new();
         // Sections back through `/Prev`, newest first; the newest location of an object wins.
         for _ in 0..64 {
+            // A section that points back to itself or a newer one: the file ends there.
+            if seen.contains(&position) {
+                break;
+            }
+            seen.push(position);
             let trailer = if pdf.get(position..)?.starts_with(b"xref") {
                 table(pdf, position + 4, &mut objects)?
             } else {
@@ -768,7 +774,7 @@ impl<'a> File<'a> {
             }
         }
         let (trailer, stream) = newest?;
-        let size = parse::entry(&trailer, "/Size")?.trim().parse::<u32>().ok()?;
+        let size = object_number(parse::entry(&trailer, "/Size")?.trim().parse().ok()?)?;
         let size = size.max(objects.keys().next_back().map_or(0, |last| last + 1));
         Some(Self {
             pdf,
@@ -1001,7 +1007,7 @@ fn table(pdf: &[u8], mut position: usize, objects: &mut BTreeMap<u32, Location>)
         for entry in 0..count {
             let line = pdf.get(position..position + 18)?;
             let offset: usize = std::str::from_utf8(&line[..10]).ok()?.parse().ok()?;
-            let number = u32::try_from(first + entry).ok()?;
+            let number = object_number(first.checked_add(entry)?)?;
             if line[17] == b'n' {
                 objects.entry(number).or_insert(Location::Offset(offset));
             }
@@ -1021,9 +1027,13 @@ fn xref_stream(pdf: &[u8], offset: usize, objects: &mut BTreeMap<u32, Location>)
         return None;
     }
     let widths = numbers(parse::entry(&dictionary, "/W")?)?;
+    // A field of more than 8 bytes holds no number of a file.
     let [kind_width, second_width, third_width] = widths[..] else {
         return None;
     };
+    if widths.iter().any(|&width| width > 8) {
+        return None;
+    }
     let size = parse::entry(&dictionary, "/Size")?.trim().parse::<usize>().ok()?;
     let index = match parse::entry(&dictionary, "/Index") {
         Some(index) => numbers(index)?,
@@ -1053,7 +1063,7 @@ fn xref_stream(pdf: &[u8], offset: usize, objects: &mut BTreeMap<u32, Location>)
             };
             let second = field(&row[kind_width..kind_width + second_width]);
             let third = field(&row[kind_width + second_width..]);
-            let number = u32::try_from(first + entry).ok()?;
+            let number = object_number(first.checked_add(entry)?)?;
             match kind {
                 1 => {
                     objects.entry(number).or_insert(Location::Offset(second));
@@ -1113,13 +1123,30 @@ fn compressed(
     let (dictionary, data) = stream(pdf, stream_number, offset, key)?;
     let first: usize = parse::entry(&dictionary, "/First")?.trim().parse().ok()?;
     let pairs = numbers(std::str::from_utf8(data.get(..first)?).ok()?)?;
-    let found = *pairs.get(index * 2)?;
+    let at = index.checked_mul(2)?;
+    let found = *pairs.get(at)?;
     if found != number as usize {
         return None;
     }
-    let start = first + pairs.get(index * 2 + 1)?;
-    let end = pairs.get(index * 2 + 3).map_or(data.len(), |next| first + next);
+    let start = first.checked_add(*pairs.get(at.checked_add(1)?)?)?;
+    let end = match pairs.get(at.checked_add(3)?) {
+        Some(next) => first.checked_add(*next)?,
+        None => data.len(),
+    };
     Some(parse::trim(data.get(start..end)?).to_vec())
+}
+
+/// The most objects a PDF may have to be signed: more than PDF readers handle (8,388,607, ISO
+/// 32000-1, Annex C), and few enough that the numbers of the update's objects stay numbers.
+const MAX_OBJECTS: usize = 1 << 30;
+
+/// `number` as the number of an object, if it is one below [`MAX_OBJECTS`].
+fn object_number(number: usize) -> Option<u32> {
+    if number < MAX_OBJECTS {
+        u32::try_from(number).ok()
+    } else {
+        None
+    }
 }
 
 /// The numbers of a text like `[1 2 3]`.
@@ -1174,6 +1201,92 @@ mod tests {
     }
 
     use super::*;
+
+    /// A PDF of a catalog, a page tree and a page, with a cross-reference stream of `widths`
+    /// (`/W`), `index` (`/Index`, if any) and the rows `rows`, unfiltered.
+    fn with_xref_stream(widths: &str, index: Option<&str>, rows: &[u8]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for (number, body) in [
+            (1, "<</Type/Catalog/Pages 2 0 R>>"),
+            (2, "<</Type/Pages/Kids[3 0 R]/Count 1>>"),
+            (3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>"),
+        ] {
+            pdf.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let xref = pdf.len();
+        let index = index.map_or_else(String::new, |index| format!("/Index{index}"));
+        pdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<</Type/XRef/Size 5/W{widths}{index}/Root 1 0 R/Length {}>>\nstream\n",
+                rows.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(rows);
+        pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        pdf
+    }
+
+    #[test]
+    fn refuses_cross_reference_streams_whose_numbers_overflow() {
+        // Fields wider than a number of 8 bytes.
+        let pdf = with_xref_stream("[18446744073709551615 2 0]", None, &[1; 20]);
+        assert!(File::read(&pdf).is_none());
+        assert!(File::read(&with_xref_stream("[9 1 0]", None, &[1; 40])).is_none());
+        // Objects numbered past the end of the numbers.
+        let pdf = with_xref_stream("[1 1 0]", Some("[18446744073709551615 2]"), &[1, 0, 1, 0]);
+        assert!(File::read(&pdf).is_none());
+        let pdf = with_xref_stream("[1 1 0]", Some("[4294967295 2]"), &[1, 0, 1, 0]);
+        assert!(File::read(&pdf).is_none());
+        // A /Size no update could count on from.
+        let pdf = with_xref_stream("[1 4 0]", Some("[0 1]"), &[1, 0, 0, 0, 0])
+            .replace_bytes(b"/Size 5", b"/Size 4294967295");
+        assert!(File::read(&pdf).is_none());
+    }
+
+    #[test]
+    fn refuses_objects_at_indexes_past_their_object_stream() {
+        // Object 5 at an index whose double overflows, and at one past the stream's objects.
+        let objects = "5 0 6 9 <<>> <<>>";
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let stream = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "7 0 obj\n<</Type/ObjStm/N 2/First 8/Length {}>>\nstream\n{objects}\nendstream\nendobj\n",
+                objects.len()
+            )
+            .as_bytes(),
+        );
+        let mut objects = BTreeMap::new();
+        objects.insert(7, Location::Offset(stream));
+        objects.insert(5, Location::Compressed(7, usize::MAX));
+        objects.insert(6, Location::Compressed(7, 3));
+        objects.insert(8, Location::Compressed(7, 0));
+        let file = File {
+            pdf: &pdf,
+            objects,
+            trailer: String::new(),
+            start: 0,
+            stream: true,
+            size: 9,
+            key: None,
+        };
+        assert!(file.body(5).is_err());
+        assert!(file.body(6).is_err());
+        // An object stream that holds another object at that index.
+        assert!(file.body(8).is_err());
+    }
+
+    trait ReplaceBytes {
+        fn replace_bytes(self, from: &[u8], to: &[u8]) -> Vec<u8>;
+    }
+
+    impl ReplaceBytes for Vec<u8> {
+        fn replace_bytes(self, from: &[u8], to: &[u8]) -> Vec<u8> {
+            let at = parse::find(&self, from).expect("found");
+            [&self[..at], to, &self[at + from.len()..]].concat()
+        }
+    }
 
     #[test]
     fn sets_entries_of_dictionaries() {
