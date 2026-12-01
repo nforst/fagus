@@ -283,8 +283,10 @@ final class Engine
     public function sign(Sign $sign): Pdf
     {
         $channel = $this->start();
-        // A binary older than signing answers the request as a message it does not know; the
-        // binary of this package's release signs, also before its version says 1.4.0.
+        // A binary older than signing is refused here. One of this package's version
+        // (`Release::VERSION`) is asked even while that is older, as it is before a release:
+        // built from the same source it signs, and a released binary of that version answers
+        // with an `E` without `id`, which is refused below as well.
         if (version_compare((string) $this->version, self::SIGN_SINCE, '<') && $this->version !== Release::VERSION) {
             throw EngineException::cannotSign($this->located, $this->version);
         }
