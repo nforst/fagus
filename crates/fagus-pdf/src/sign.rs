@@ -511,7 +511,9 @@ const TIMESTAMP_ROOM: usize = 12 * 1024;
 /// Signs `pdf` as an incremental update. `time` is the time of signing unless the signature has
 /// its own. An encrypted PDF needs [`sign_encrypted`].
 pub fn sign(pdf: &[u8], signature: &Signature, time: Date) -> Result<Vec<u8>, PdfError> {
-    sign_inner(pdf, signature, time, None, false).map_err(PdfError::Sign)
+    sign_inner(pdf, signature, time, None, false)
+        .map(|signed| signed.pdf)
+        .map_err(PdfError::Sign)
 }
 
 /// Signs `pdf`, a finished PDF made by Fagus or elsewhere, as an incremental update, so that it
@@ -537,15 +539,11 @@ pub fn sign_existing(
                 .to_owned(),
         ));
     }
-    let encryptor = match (update::encryption(pdf).map_err(PdfError::Sign)?, encryption) {
-        (Some(dictionary), Some(encryption)) => {
-            Some(Encryptor::unlocked(&dictionary, encryption).map_err(PdfError::Sign)?)
-        }
-        _ => None,
-    };
-    let pages = update::page_count(pdf, encryptor.as_ref()).map_err(PdfError::Sign)?;
-    let pdf = sign_inner(pdf, signature, time, encryption, true).map_err(PdfError::Sign)?;
-    Ok(Signed { pdf, pages })
+    let signed = sign_inner(pdf, signature, time, encryption, true).map_err(PdfError::Sign)?;
+    Ok(Signed {
+        pdf: signed.pdf,
+        pages: signed.pages,
+    })
 }
 
 /// A PDF signed by [`sign_existing`].
@@ -567,7 +565,16 @@ pub fn sign_encrypted(
     time: Date,
     encryption: &Encryption,
 ) -> Result<Vec<u8>, PdfError> {
-    sign_inner(pdf, signature, time, Some(encryption), false).map_err(PdfError::Sign)
+    sign_inner(pdf, signature, time, Some(encryption), false)
+        .map(|signed| signed.pdf)
+        .map_err(PdfError::Sign)
+}
+
+/// A PDF signed by [`sign_inner`], with what [`sign_existing`] tells of it.
+struct Inner {
+    pdf: Vec<u8>,
+    /// The number of pages of a PDF signed as it is (0 for one Fagus has just rendered).
+    pages: usize,
 }
 
 fn sign_inner(
@@ -576,12 +583,18 @@ fn sign_inner(
     time: Date,
     encryption: Option<&Encryption>,
     existing: bool,
-) -> Result<Vec<u8>, String> {
-    let mut encryptor = match (update::encryption(pdf)?, encryption) {
+) -> Result<Inner, String> {
+    // The PDF is read once for the signature; the updates after it read the file they extend.
+    let mut file = update::File::read(pdf).ok_or("the PDF's cross-reference sections could not be read")?;
+    let mut encryptor = match (file.encryption()?, encryption) {
         (None, _) => None,
         (Some(dictionary), Some(encryption)) => Some(Encryptor::unlocked(&dictionary, encryption)?),
         (Some(_), None) => return Err("the PDF is encrypted, and its password was not given".to_owned()),
     };
+    if let Some(encryptor) = &encryptor {
+        file.unlock(*encryptor.key());
+    }
+    let pages = if existing { update::page_count(&file)? } else { 0 };
     if signature.archive && (signature.timestamper.is_none() || signature.revocation.is_none()) {
         return Err(
             "an archive timestamp (B-LTA) needs a timestamp (B-T) and revocation data (B-LT)".to_owned(),
@@ -648,7 +661,7 @@ fn sign_inner(
     // A second attempt with the room the first needed, should a timestamp be larger than
     // expected.
     for _ in 0..2 {
-        let mut prepared = update::prepare(pdf, &fields, room, encryptor.as_mut())?;
+        let mut prepared = update::prepare(&file, &fields, room, encryptor.as_mut())?;
         let mut hasher = Sha256::new();
         for range in prepared.signed_ranges() {
             hasher.update(range);
@@ -684,13 +697,14 @@ fn sign_inner(
         let signed = envelope::signed_data(&chain, attributes, algorithm, &value, token).map_err(error)?;
         if prepared.fill(&signed) {
             let token_certificates = token.map(revocation::token_certificates).unwrap_or_default();
-            return long_term(
+            let pdf = long_term(
                 prepared.pdf,
                 signature,
                 &chain,
                 token_certificates,
                 encryptor.as_mut(),
-            );
+            )?;
+            return Ok(Inner { pdf, pages });
         }
         room = signed.len() + OVERHEAD;
     }
@@ -743,8 +757,9 @@ fn long_term(
             existing: false,
         };
         let mut room = TIMESTAMP_ROOM;
+        let file = update::open(&pdf, encryptor.as_deref())?;
         for _ in 0..2 {
-            let mut prepared = update::prepare(&pdf, &fields, room, encryptor.as_deref_mut())?;
+            let mut prepared = update::prepare(&file, &fields, room, encryptor.as_deref_mut())?;
             let mut hasher = Sha256::new();
             for range in prepared.signed_ranges() {
                 hasher.update(range);
@@ -1430,7 +1445,11 @@ mod tests {
                 String::from_utf8_lossy(plain)
             );
         }
-        let dictionary = update::encryption(&signed).expect("readable").expect("encrypted");
+        let dictionary = update::File::read(&signed)
+            .expect("readable")
+            .encryption()
+            .expect("readable")
+            .expect("encrypted");
         let (key, _) = crate::encrypt::unlock(&dictionary, "benutzer").expect("key");
         let text = String::from_utf8_lossy(update).into_owned();
         let at = text.find("/Reason").expect("reason") + "/Reason".len();

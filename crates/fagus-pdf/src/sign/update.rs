@@ -9,10 +9,14 @@
 //! In an encrypted PDF, the update's strings and streams are encrypted with the file's key, as
 //! the objects before them are, except the signature itself (ISO 32000-2, §7.6.2).
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::ops::Range;
+use std::rc::Rc;
+
+use fagus_dom::budget;
 
 use crate::encrypt::{self, Encryptor};
 use crate::parse;
@@ -89,19 +93,9 @@ impl Prepared {
 /// Width of each number of the byte range placeholder.
 const RANGE_DIGITS: usize = 10;
 
-/// The encryption dictionary of `pdf`, if it is encrypted.
-pub(crate) fn encryption(pdf: &[u8]) -> Result<Option<String>, String> {
-    let file = File::read(pdf).ok_or("the PDF's cross-reference sections could not be read")?;
-    file.encryption()
-}
-
-/// The number of pages of `pdf` (`/Count` of its page tree), read with the file key of an
-/// encrypted one.
-pub(crate) fn page_count(pdf: &[u8], encryptor: Option<&Encryptor>) -> Result<usize, String> {
-    let file = open(pdf, encryptor)?;
-    let root = reference(parse::entry(&file.trailer, "/Root").ok_or("the PDF has no catalog")?)
-        .ok_or("the PDF's catalog is not an indirect object")?;
-    let catalog = file.dictionary(root)?;
+/// The number of pages of `file` (`/Count` of its page tree).
+pub(crate) fn page_count(file: &File<'_>) -> Result<usize, String> {
+    let catalog = file.catalog()?;
     let pages = parse::entry(&catalog, "/Pages")
         .and_then(reference)
         .ok_or("the PDF has no pages")?;
@@ -174,6 +168,8 @@ impl Revision<'_, '_> {
     /// The file with the update appended, and where each of its objects starts.
     fn write(mut self) -> Result<(Vec<u8>, BTreeMap<u32, usize>), String> {
         let file = self.file;
+        // The file is copied: one more of it must fit into the memory budget.
+        budget::ensure_room(budget::Kind::Resources, file.pdf.len() as u64);
         let mut out = file.pdf.to_vec();
         if !matches!(out.last(), Some(b'\n' | b'\r')) {
             out.push(b'\n');
@@ -247,7 +243,7 @@ impl Revision<'_, '_> {
 }
 
 /// Reads `pdf` for an update, with the file key of an encrypted one.
-fn open<'a>(pdf: &'a [u8], encryptor: Option<&Encryptor>) -> Result<File<'a>, String> {
+pub(crate) fn open<'a>(pdf: &'a [u8], encryptor: Option<&Encryptor>) -> Result<File<'a>, String> {
     let mut file = File::read(pdf).ok_or("the PDF's cross-reference sections could not be read")?;
     if file.encryption()?.is_some() {
         let encryptor = encryptor.ok_or("the PDF is encrypted, and its password was not given")?;
@@ -256,19 +252,18 @@ fn open<'a>(pdf: &'a [u8], encryptor: Option<&Encryptor>) -> Result<File<'a>, St
     Ok(file)
 }
 
-/// Appends the signature's update to `pdf`, with room for a signature of `room` bytes.
+/// Appends the signature's update to `file`, with room for a signature of `room` bytes.
 pub(crate) fn prepare(
-    pdf: &[u8],
+    file: &File<'_>,
     fields: &Fields,
     room: usize,
     mut encryptor: Option<&mut Encryptor>,
 ) -> Result<Prepared, String> {
-    let file = open(pdf, encryptor.as_deref())?;
-    let root = reference(parse::entry(&file.trailer, "/Root").ok_or("the PDF has no catalog")?)
-        .ok_or("the PDF's catalog is not an indirect object")?;
+    let pdf = file.pdf;
+    let root = file.root()?;
     let catalog = file.dictionary(root)?;
     let mut revision = Revision {
-        file: &file,
+        file,
         objects: BTreeMap::new(),
         next: file.size,
     };
@@ -302,7 +297,7 @@ pub(crate) fn prepare(
     {
         return Err("the PDF is certified already".to_owned());
     }
-    if fields.existing && allows_no_changes(&file, &catalog)? {
+    if fields.existing && allows_no_changes(file, &catalog)? {
         return Err("the PDF is certified to allow no changes, so it cannot be signed again".to_owned());
     }
 
@@ -500,8 +495,7 @@ pub(crate) fn add_validation(
     mut encryptor: Option<&mut Encryptor>,
 ) -> Result<Vec<u8>, String> {
     let file = open(pdf, encryptor.as_deref())?;
-    let root = reference(parse::entry(&file.trailer, "/Root").ok_or("the PDF has no catalog")?)
-        .ok_or("the PDF's catalog is not an indirect object")?;
+    let root = file.root()?;
     let catalog = file.dictionary(root)?;
     let mut revision = Revision {
         file: &file,
@@ -723,10 +717,61 @@ enum Location {
     Compressed(u32, usize),
 }
 
+/// The most bytes the streams of a file decode to, all together, also without a memory budget:
+/// cross-reference streams of more objects than PDF readers handle, and the object streams read
+/// for a signature.
+const MAX_DECODED: u64 = 1 << 30;
+
+/// What the streams of a file may still decode to: what is left of [`MAX_DECODED`], and the
+/// memory they hold, charged to the budget while the file is read.
+struct Decoding {
+    held: budget::Held,
+    left: u64,
+}
+
+/// `data` decompressed with Flate, within what `decoding` has left and the room of the memory
+/// budget: `None` if it is larger or cannot be decompressed. A small stream can stand for
+/// gigabytes, so it is decoded a piece at a time, and the memory is charged before it is taken.
+fn inflate(data: &[u8], decoding: &mut Decoding) -> Option<Vec<u8>> {
+    let mut decoder = flate2::read::ZlibDecoder::new(data);
+    let mut out = Vec::new();
+    let mut piece = vec![0; 64 << 10];
+    loop {
+        let read = decoder.read(&mut piece).ok()?;
+        if read == 0 {
+            return Some(out);
+        }
+        decoding.left = decoding.left.checked_sub(read as u64)?;
+        if out.len() + read > out.capacity() {
+            let more = out.capacity().max(piece.len());
+            budget::ensure_room(budget::Kind::Resources, more as u64);
+            let before = out.capacity();
+            out.reserve_exact(more);
+            decoding.held.add((out.capacity() - before) as u64);
+        }
+        out.extend_from_slice(&piece[..read]);
+        budget::check_time();
+    }
+}
+
+/// An object stream, decoded: its data, where its objects start (`/First`), and the numbers and
+/// offsets of its objects, in pairs.
+struct ObjectStream {
+    data: Vec<u8>,
+    first: usize,
+    pairs: Vec<usize>,
+}
+
 /// A finished PDF, read through its cross-reference sections.
 pub(crate) struct File<'a> {
     pdf: &'a [u8],
     objects: BTreeMap<u32, Location>,
+    /// The offsets of the objects, in order: an object ends before the next one starts, which
+    /// bounds the search for its end.
+    offsets: Vec<usize>,
+    /// The object streams decoded so far, each once (`None` if it cannot be read).
+    streams: RefCell<HashMap<u32, Option<Rc<ObjectStream>>>>,
+    decoding: RefCell<Decoding>,
     /// The newest trailer, or the dictionary of the newest cross-reference stream.
     pub(crate) trailer: String,
     /// Where the newest cross-reference section starts.
@@ -747,6 +792,10 @@ impl<'a> File<'a> {
         let mut position = start;
         let mut newest: Option<(String, bool)> = None;
         let mut seen = Vec::new();
+        let mut decoding = Decoding {
+            held: budget::hold(budget::Kind::Resources, 0),
+            left: MAX_DECODED,
+        };
         // Sections back through `/Prev`, newest first; the newest location of an object wins.
         for _ in 0..64 {
             // A section that points back to itself or a newer one: the file ends there.
@@ -754,10 +803,11 @@ impl<'a> File<'a> {
                 break;
             }
             seen.push(position);
+            budget::check_time_now();
             let trailer = if pdf.get(position..)?.starts_with(b"xref") {
                 table(pdf, position + 4, &mut objects)?
             } else {
-                xref_stream(pdf, position, &mut objects)?
+                xref_stream(pdf, position, &mut objects, &mut decoding)?
             };
             let stream = !pdf.get(position..)?.starts_with(b"xref");
             let previous = parse::entry(&trailer, "/Prev").and_then(|value| value.trim().parse().ok());
@@ -765,7 +815,7 @@ impl<'a> File<'a> {
             if let Some(hybrid) =
                 parse::entry(&trailer, "/XRefStm").and_then(|value| value.trim().parse().ok())
             {
-                xref_stream(pdf, hybrid, &mut objects)?;
+                xref_stream(pdf, hybrid, &mut objects, &mut decoding)?;
             }
             newest.get_or_insert((trailer, stream));
             match previous {
@@ -776,9 +826,21 @@ impl<'a> File<'a> {
         let (trailer, stream) = newest?;
         let size = object_number(parse::entry(&trailer, "/Size")?.trim().parse().ok()?)?;
         let size = size.max(objects.keys().next_back().map_or(0, |last| last + 1));
+        let mut offsets: Vec<usize> = objects
+            .values()
+            .filter_map(|location| match location {
+                Location::Offset(offset) => Some(*offset),
+                Location::Compressed(..) => None,
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
         Some(Self {
             pdf,
             objects,
+            offsets,
+            streams: RefCell::new(HashMap::new()),
+            decoding: RefCell::new(decoding),
             trailer,
             start,
             stream,
@@ -788,9 +850,50 @@ impl<'a> File<'a> {
     }
 
     /// Reads the objects of an encrypted PDF with its file key.
-    #[cfg(test)]
     pub(crate) fn unlock(&mut self, key: [u8; 32]) {
         self.key = Some(key);
+    }
+
+    /// The number of the catalog.
+    pub(crate) fn root(&self) -> Result<u32, String> {
+        reference(parse::entry(&self.trailer, "/Root").ok_or("the PDF has no catalog")?)
+            .ok_or_else(|| "the PDF's catalog is not an indirect object".to_owned())
+    }
+
+    /// The catalog.
+    pub(crate) fn catalog(&self) -> Result<String, String> {
+        self.dictionary(self.root()?)
+    }
+
+    /// The object `number` at `offset`, found in the file up to where the next object starts.
+    fn object_at(&self, number: u32, offset: usize) -> Option<parse::Object> {
+        let next = self.offsets.partition_point(|&start| start <= offset);
+        let end = self.offsets.get(next).copied().unwrap_or(self.pdf.len());
+        parse::object(self.pdf.get(..end)?, number, offset)
+    }
+
+    /// Object stream `number`, decoded once.
+    fn object_stream(&self, number: u32) -> Option<Rc<ObjectStream>> {
+        if let Some(stream) = self.streams.borrow().get(&number) {
+            return stream.clone();
+        }
+        let decoded = (|| {
+            let Some(Location::Offset(offset)) = self.objects.get(&number).copied() else {
+                return None;
+            };
+            let object = self.object_at(number, offset)?;
+            let (dictionary, data) = stream(
+                self.pdf,
+                &object,
+                self.key.as_ref(),
+                &mut self.decoding.borrow_mut(),
+            )?;
+            let first: usize = parse::entry(&dictionary, "/First")?.trim().parse().ok()?;
+            let pairs = numbers(std::str::from_utf8(data.get(..first)?).ok()?)?;
+            Some(Rc::new(ObjectStream { data, first, pairs }))
+        })();
+        self.streams.borrow_mut().insert(number, decoded.clone());
+        decoded
     }
 
     /// The encryption dictionary, if the PDF is encrypted.
@@ -818,6 +921,7 @@ impl<'a> File<'a> {
             .split(" R")
             .filter_map(|reference| reference.split_whitespace().next()?.parse::<u32>().ok())
             .filter_map(|number| {
+                budget::check_time();
                 let body = self.dictionary(number).ok()?;
                 let name = parse::entry(&body, "/T")
                     .map(|value| self.text(number, value.trim()))
@@ -860,20 +964,19 @@ impl<'a> File<'a> {
 
     /// The text of object `number`: what lies between `obj` and `endobj`.
     fn body(&self, number: u32) -> Result<String, String> {
+        budget::check_time();
         let missing = || format!("object {number} of the PDF cannot be read");
         let bytes = match *self.objects.get(&number).ok_or_else(missing)? {
             Location::Offset(offset) => {
-                let object = parse::object(self.pdf, number, offset).ok_or_else(missing)?;
+                let object = self.object_at(number, offset).ok_or_else(missing)?;
                 if object.data.is_some() {
                     return Err(missing());
                 }
                 parse::trim(&self.pdf[object.body]).to_vec()
             }
             Location::Compressed(stream, index) => {
-                let Some(Location::Offset(offset)) = self.objects.get(&stream).copied() else {
-                    return Err(missing());
-                };
-                compressed(self.pdf, stream, offset, number, index, self.key.as_ref()).ok_or_else(missing)?
+                let stream = self.object_stream(stream).ok_or_else(missing)?;
+                compressed(&stream, number, index).ok_or_else(missing)?
             }
         };
         String::from_utf8(bytes).map_err(|_| missing())
@@ -1005,6 +1108,9 @@ fn table(pdf: &[u8], mut position: usize, objects: &mut BTreeMap<u32, Location>)
         let (count, after) = parse::number_after(pdf, after)?;
         position = parse::skip_whitespace(pdf, after);
         for entry in 0..count {
+            if entry % 1024 == 0 {
+                budget::check_time();
+            }
             let line = pdf.get(position..position + 18)?;
             let offset: usize = std::str::from_utf8(&line[..10]).ok()?.parse().ok()?;
             let number = object_number(first.checked_add(entry)?)?;
@@ -1020,9 +1126,14 @@ fn table(pdf: &[u8], mut position: usize, objects: &mut BTreeMap<u32, Location>)
 }
 
 /// Reads the cross-reference stream at `offset` and returns its dictionary.
-fn xref_stream(pdf: &[u8], offset: usize, objects: &mut BTreeMap<u32, Location>) -> Option<String> {
+fn xref_stream(
+    pdf: &[u8],
+    offset: usize,
+    objects: &mut BTreeMap<u32, Location>,
+    decoding: &mut Decoding,
+) -> Option<String> {
     let number = u32::try_from(parse::number_after(pdf, offset)?.0).ok()?;
-    let (dictionary, data) = stream(pdf, number, offset, None)?;
+    let (dictionary, data) = stream(pdf, &parse::object(pdf, number, offset)?, None, decoding)?;
     if parse::entry(&dictionary, "/Type")?.trim() != "/XRef" {
         return None;
     }
@@ -1054,6 +1165,9 @@ fn xref_stream(pdf: &[u8], offset: usize, objects: &mut BTreeMap<u32, Location>)
             return None;
         };
         for entry in 0..count {
+            if entry % 1024 == 0 {
+                budget::check_time();
+            }
             let row = rows.next()?;
             // A missing type field means type 1.
             let kind = if kind_width == 0 {
@@ -1080,11 +1194,14 @@ fn xref_stream(pdf: &[u8], offset: usize, objects: &mut BTreeMap<u32, Location>)
     Some(dictionary)
 }
 
-/// The dictionary and the decoded data of the stream object `number` at `offset`, decrypted
-/// with `key`.
-fn stream(pdf: &[u8], number: u32, offset: usize, key: Option<&[u8; 32]>) -> Option<(String, Vec<u8>)> {
-    let object = parse::object(pdf, number, offset)?;
-    let data = &pdf[object.data?];
+/// The dictionary and the decoded data of the stream `object` of `pdf`, decrypted with `key`.
+fn stream(
+    pdf: &[u8],
+    object: &parse::Object,
+    key: Option<&[u8; 32]>,
+    decoding: &mut Decoding,
+) -> Option<(String, Vec<u8>)> {
+    let data = pdf.get(object.data.clone()?)?;
     let decrypted;
     let data = match key {
         Some(key) => {
@@ -1101,28 +1218,16 @@ fn stream(pdf: &[u8], number: u32, offset: usize, key: Option<&[u8; 32]>) -> Opt
     }
     let data = match parse::entry(&dictionary, "/Filter").map(str::trim) {
         None => data.to_vec(),
-        Some("/FlateDecode" | "[/FlateDecode]") => {
-            let mut out = Vec::new();
-            flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).ok()?;
-            out
-        }
+        Some("/FlateDecode" | "[/FlateDecode]") => inflate(data, decoding)?,
         Some(_) => return None,
     };
     Some((dictionary, data))
 }
 
-/// Object `number`, at `index` of the object stream `stream` at `offset`.
-fn compressed(
-    pdf: &[u8],
-    stream_number: u32,
-    offset: usize,
-    number: u32,
-    index: usize,
-    key: Option<&[u8; 32]>,
-) -> Option<Vec<u8>> {
-    let (dictionary, data) = stream(pdf, stream_number, offset, key)?;
-    let first: usize = parse::entry(&dictionary, "/First")?.trim().parse().ok()?;
-    let pairs = numbers(std::str::from_utf8(data.get(..first)?).ok()?)?;
+/// Object `number`, at `index` of the object stream `stream`.
+fn compressed(stream: &ObjectStream, number: u32, index: usize) -> Option<Vec<u8>> {
+    let ObjectStream { data, first, pairs } = stream;
+    let first = *first;
     let at = index.checked_mul(2)?;
     let found = *pairs.get(at)?;
     if found != number as usize {
@@ -1265,6 +1370,12 @@ mod tests {
         let file = File {
             pdf: &pdf,
             objects,
+            offsets: vec![stream],
+            streams: RefCell::new(HashMap::new()),
+            decoding: RefCell::new(Decoding {
+                held: budget::Held::none(budget::Kind::Resources),
+                left: MAX_DECODED,
+            }),
             trailer: String::new(),
             start: 0,
             stream: true,

@@ -71,6 +71,73 @@ fn handmade(objects: &[&str]) -> Vec<u8> {
     out
 }
 
+/// A PDF 1.5 file as other programs write them, with object streams: `objects` (numbered from
+/// 1, the first the catalog) at offsets, `packed` (numbered on from there) in an object stream,
+/// and a cross-reference stream, both compressed with Flate.
+fn packed(objects: &[&str], packed: &[String]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let deflate = |data: &[u8]| {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(data).expect("written");
+        encoder.finish().expect("written")
+    };
+    let mut out = b"%PDF-1.5\n".to_vec();
+    // Type 1 rows (offsets) and type 2 rows (object stream, index), by number.
+    let mut rows: Vec<(u8, usize, usize)> = vec![(0, 0, 0)];
+    for (index, object) in objects.iter().enumerate() {
+        rows.push((1, out.len(), 0));
+        out.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let first_packed = objects.len() + 1;
+    let stream_number = first_packed + packed.len();
+    let mut header = String::new();
+    let mut bodies = String::new();
+    for (index, object) in packed.iter().enumerate() {
+        write!(header, "{} {} ", first_packed + index, bodies.len()).expect("written");
+        bodies.push_str(object);
+        bodies.push('\n');
+        rows.push((2, stream_number, index));
+    }
+    let data = deflate(format!("{header}{bodies}").as_bytes());
+    rows.push((1, out.len(), 0));
+    out.extend(
+        format!(
+            "{stream_number} 0 obj\n<< /Type /ObjStm /N {} /First {} /Filter /FlateDecode /Length {} >>\nstream\n",
+            packed.len(),
+            header.len(),
+            data.len()
+        )
+        .as_bytes(),
+    );
+    out.extend(&data);
+    out.extend(b"\nendstream\nendobj\n");
+    let xref = out.len();
+    rows.push((1, xref, 0));
+    let table: Vec<u8> = rows
+        .iter()
+        .flat_map(|&(kind, second, third)| {
+            let mut row = vec![kind];
+            row.extend(&u32::try_from(second).expect("offset").to_be_bytes());
+            row.extend(&u16::try_from(third).expect("index").to_be_bytes());
+            row
+        })
+        .collect();
+    let data = deflate(&table);
+    out.extend(
+        format!(
+            "{} 0 obj\n<< /Type /XRef /Size {} /W [1 4 2] /Root 1 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+            rows.len() - 1,
+            rows.len(),
+            data.len()
+        )
+        .as_bytes(),
+    );
+    out.extend(&data);
+    out.extend(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
+}
+
 /// A content stream object that writes `text` in Helvetica.
 fn text_stream(text: &str) -> String {
     let content = format!("BT /F1 12 Tf 20 20 Td ({text}) Tj ET");
@@ -206,6 +273,102 @@ fn signs_pdfs_other_programs_wrote_and_keeps_their_form() {
     // The form keeps its text field beside the new signature field, and the first page its link.
     assert!(update.contains("/Fields[10 0 R "), "{update}");
     assert!(update.contains("/Annots[11 0 R 10 0 R "), "{update}");
+}
+
+#[test]
+fn reads_each_object_stream_once() {
+    use std::fmt::Write as _;
+    // 20,000 fields in one object stream: each read on its own, the stream was decoded for each.
+    let count = 20_000;
+    let fields: Vec<String> = (0..count)
+        .map(|index| format!("<< /FT /Tx /T (f{index}) >>"))
+        .collect();
+    let references = (0..count).fold(String::new(), |mut references, index| {
+        write!(references, "{} 0 R ", index + 4).expect("written");
+        references
+    });
+    let catalog = format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{references}] >> >>");
+    let pdf = packed(
+        &[
+            &catalog,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        ],
+        &fields,
+    );
+    let output = Sign::new(pdf.clone(), signature())
+        .time(CREATED)
+        .limits(Limits::new().time(Some(Duration::from_secs(20))))
+        .write()
+        .expect("signed within the time limit");
+    assert!(output.pdf.starts_with(&pdf));
+    let update = String::from_utf8_lossy(&output.pdf[pdf.len()..]).into_owned();
+    assert!(update.contains("/T(Signature1)"), "{update}");
+    qpdf_check(&output.pdf);
+}
+
+#[test]
+fn decodes_streams_within_the_memory_budget() {
+    use std::io::Write as _;
+    // A cross-reference stream of a few kilobytes that decompresses to 32 MiB: its rows, then
+    // zeros (rows of free objects), as a PDF bomb has them.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+    ];
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut rows = vec![0_u8; 7];
+    for (index, object) in objects.iter().enumerate() {
+        rows.push(1);
+        rows.extend(&u32::try_from(pdf.len()).expect("offset").to_be_bytes());
+        rows.extend([0, 0]);
+        pdf.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    rows.push(1);
+    rows.extend(&u32::try_from(xref).expect("offset").to_be_bytes());
+    rows.extend([0, 0]);
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&rows).expect("written");
+    let zeros = vec![0; 1 << 20];
+    for _ in 0..32 {
+        encoder.write_all(&zeros).expect("written");
+    }
+    let data = encoder.finish().expect("written");
+    pdf.extend(
+        format!(
+            "4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 2] /Root 1 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+            data.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend(&data);
+    pdf.extend(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+
+    let budget = 8 << 20;
+    let result = Sign::new(pdf.clone(), signature())
+        .time(CREATED)
+        .limits(Limits::new().memory(Some(budget)))
+        .write();
+    assert!(
+        matches!(
+            result,
+            Err(Error::MemoryBudget {
+                budget: 8_388_608,
+                ..
+            })
+        ),
+        "{:?}",
+        result.map(|output| output.pdf.len())
+    );
+    // With room for it, the file is signed.
+    let output = Sign::new(pdf.clone(), signature())
+        .time(CREATED)
+        .limits(Limits::new().memory(Some(256 << 20)))
+        .write()
+        .expect("signed");
+    assert!(output.pdf.starts_with(&pdf));
 }
 
 #[test]
