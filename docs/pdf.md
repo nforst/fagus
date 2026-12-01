@@ -1084,7 +1084,8 @@ Rendering fails with ``the document has no element with the id `signature` for t
 if there is no such element, and with ``the element for the signature has no box to show it in``
 if it is not rendered (`display: none`) or transformed. An element broken across pages gets a
 widget on each page, all of one field. Positioned descendants with a `z-index` of their own are
-painted with their stacking context, on the page. On the command line, `--sign-element signature`.
+painted with their stacking context, on the page. On the command line, `--sign-element signature`
+or `--sign-area 1,340,700,200,60`.
 
 ### Long-term signatures (PAdES B-LT and B-LTA)
 
@@ -1285,7 +1286,7 @@ and in Laravel `Fagus::sign()` returns a `PendingSign` ([laravel.md](laravel.md#
 `fagus render --sign-p12 signing.p12` signs with a PKCS#12 file; the password comes from the
 environment variable `FAGUS_SIGN_PASSWORD` or a file (`--sign-password-file`), not from the
 command line, where other users of the machine could read it (see [cli.md](cli.md)).
-`--sign-certify` and `--sign-element` certify and place the signature. The command line does not
+`--sign-certify` certifies the signature, `--sign-element` and `--sign-area` place it. The command line does not
 timestamp and adds no validation data. In Rust, `Document::sign` takes a `fagus::Signature`,
 with the traits `Signer`, `Timestamper` and `Revocation` for keys, authorities and responders
 outside (see [rust.md](rust.md)).
