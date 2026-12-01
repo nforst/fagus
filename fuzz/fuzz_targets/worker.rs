@@ -24,6 +24,8 @@ mod memory;
 mod merge;
 #[path = "../../crates/fagus-cli/src/request.rs"]
 mod request;
+#[path = "../../crates/fagus-cli/src/sign.rs"]
+mod sign;
 #[path = "../../crates/fagus-cli/src/worker.rs"]
 mod worker;
 
@@ -53,6 +55,7 @@ mod sandbox {
 enum Message {
     Render(Render),
     Merge(Merge),
+    Sign(SignPdf),
     Font(Vec<u8>),
     Resource {
         found: Option<bool>,
@@ -172,6 +175,77 @@ impl Merge {
             .filter(|_| self.fixtures)
             .filter_map(|name| std::fs::read(format!("{media}/{name}")).ok());
         fixtures.chain(self.blobs.iter().cloned()).collect()
+    }
+}
+
+/// A sign request (`G`): a PDF of the tests or arbitrary data, signed with the key of the tests
+/// or by a signer of the caller's own (whose questions the messages after it answer, or not),
+/// invisibly or in an area or element that may not fit.
+#[derive(Arbitrary, Debug)]
+struct SignPdf {
+    id: u64,
+    /// The data block of the PDF: the key and the certificate of the tests come first, then the
+    /// PDFs of the tests if `fixtures`, then `blobs`.
+    pdf: u8,
+    fixtures: bool,
+    /// Whether the key of the tests signs, else a signer of the caller's own.
+    key: bool,
+    password: Option<String>,
+    area: Option<(u8, i16, i16, i16, i16)>,
+    element: bool,
+    certify: Option<Word>,
+    limits: Option<(u16, u16)>,
+    blobs: Vec<Vec<u8>>,
+}
+
+const CERTIFICATIONS: &[&str] = &["no-changes", "fill-forms", "annotate"];
+
+impl SignPdf {
+    fn header(&self) -> Value {
+        let mut signature = Map::new();
+        if self.key {
+            signature.insert("pkcs12".to_owned(), Value::from(0));
+            signature.insert("password".to_owned(), Value::from("fagus-test-only"));
+        } else {
+            signature.insert("certificates".to_owned(), Value::from(vec![1]));
+        }
+        if let Some((page, x, y, width, height)) = self.area {
+            signature.insert(
+                "area".to_owned(),
+                serde_json::json!({ "page": page, "x": x, "y": y, "width": width, "height": height }),
+            );
+        }
+        if self.element {
+            signature.insert("element".to_owned(), Value::from("signatur"));
+        }
+        optional(
+            &mut signature,
+            "certify",
+            self.certify.as_ref().map(|certify| certify.of(CERTIFICATIONS)),
+        );
+        let mut map = Map::new();
+        map.insert("id".to_owned(), Value::from(self.id));
+        map.insert("pdf".to_owned(), Value::from(self.pdf));
+        map.insert("signature".to_owned(), Value::Object(signature));
+        optional(&mut map, "password", self.password.as_deref().map(Value::from));
+        if let Some((kib, milliseconds)) = self.limits {
+            map.insert("memoryBudget".to_owned(), Value::from((u64::from(kib) + 1) << 10));
+            map.insert("timeLimit".to_owned(), Value::from(u64::from(milliseconds) + 1));
+        }
+        Value::Object(map)
+    }
+
+    fn blobs(&self) -> Vec<Vec<u8>> {
+        let signing = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/signing");
+        let media = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/corpus/images/media");
+        let keys = ["rsa.p12", "rsa.pem"]
+            .iter()
+            .map(|name| std::fs::read(format!("{signing}/{name}")).unwrap_or_default());
+        let fixtures = PDFS
+            .iter()
+            .filter(|_| self.fixtures)
+            .filter_map(|name| std::fs::read(format!("{media}/{name}")).ok());
+        keys.chain(fixtures).chain(self.blobs.iter().cloned()).collect()
     }
 }
 
@@ -346,6 +420,7 @@ fn stream(messages: &[Message]) -> Vec<u8> {
         match message {
             Message::Render(render) => frame(&mut stream, b'R', render.header(), &render.blobs),
             Message::Merge(merge) => frame(&mut stream, b'M', merge.header(), &merge.blobs()),
+            Message::Sign(sign) => frame(&mut stream, b'G', sign.header(), &sign.blobs()),
             Message::Font(data) => frame(&mut stream, b'F', json!({}), std::slice::from_ref(data)),
             Message::Resource { found, data } => {
                 let mut header = Map::new();

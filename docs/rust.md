@@ -239,6 +239,8 @@ font whose first could not be loaded, the sprites and images of inline SVG, and 
 | `pages` | `usize` | The number of pages |
 | `diagnostics` | `Vec<Diagnostic>` | CSS that was ignored, resources that are missing, warnings about the PDF |
 | `timings` | `Timings` | `parse`, `style`, `layout`, `paint` and `pdf`, each a `Duration` |
+| `encrypted` | `bool` | Whether the PDF is encrypted (`encrypt`) |
+| `forms` | `bool` | Whether the PDF has fields to fill in, signature fields aside: for a render, whether `forms(true)` made fields of form controls (`false` for a document without any); for `Sign`, whether the PDF given has such fields |
 | `layout` | `Option<Layout>` | Where the elements with an `id` ended up, with `report_layout(true)` |
 
 A `Diagnostic` has a `severity` (`Severity::Info`, `Warning` or `Error`, ordered so that
@@ -382,6 +384,38 @@ ones, and where it cannot keep their tags whole. What the merged PDF keeps and w
 [pdf.md](pdf.md#merge-pdfs), the links and tags it keeps in
 [pdf.md](pdf.md#keep-the-links-and-the-tags).
 
+## Sign a finished PDF
+
+`Sign` signs a finished PDF, made by Fagus earlier or by any other program, on the calling thread,
+without an engine. The PDF is signed as it is, as an incremental update, so that it stays byte
+for byte the start of the signed one. `fagus::sign` signs with a signature; the builder takes the
+passwords of an encrypted PDF, the time and the limits:
+
+```rust
+use fagus::{Encryption, Sign, Signature};
+
+let signature = Signature::pkcs12(&std::fs::read("signing.p12")?, "secret")?.reason("Rechnung");
+let output = fagus::sign(std::fs::read("invoice.pdf")?, &signature)?;
+std::fs::write("invoice-signed.pdf", &output.pdf)?;
+
+let output = Sign::new(std::fs::read("encrypted.pdf")?, signature.visible_at(1, 380.0, 40.0, 180.0, 50.0))
+    .encryption(Encryption::new().user_password("öffnen"))
+    .write()?;
+```
+
+| Method | Description |
+|---|---|
+| `Sign::new(impl Into<Arc<Vec<u8>>>, Signature)` | The PDF to sign, and the signature |
+| `encryption(Encryption)` | The user or the owner password of an encrypted PDF; either opens it, but only the owner password signs one whose permissions forbid adding form fields |
+| `time(Date)` | The time of signing, unless the signature has its own; now if not set |
+| `limits(Limits)` | The memory budget and time limit (default `Limits::new()`); the PDF and what its streams decode to count against the budget, and the time runs while a `Signer`, `Timestamper` or `Revocation` answers |
+| `write()` | Signs, and returns an `Output` with `pdf`, `pages`, `encrypted` and `forms` (of the PDF given: whether it is encrypted, and whether its form has fields to fill in besides signature fields) and `timings.pdf` |
+
+The signature is any `Signature`, placed with `visible_at` or invisible; `visible_on` needs the
+HTML of a document and is refused. `write()` fails with `Error::Pdf` holding `PdfError::Sign`,
+whose message says why ([pdf.md](pdf.md#sign-a-finished-pdf)), or with `Error::MemoryBudget` or
+`Error::TimeLimit`.
+
 ## Threads
 
 `Engine`, `Document`, `Output`, `Error` and `Failure` are `Send` and `Sync`. `render` takes `&self`, so one
@@ -426,8 +460,8 @@ that uses it. So that a minor release can add a variant or a field, these types 
 
 `Severity` is not: `Info`, `Warning` and `Error` are the severities of the command line and the
 worker protocol and stay the same within a major release. Which severity a diagnostic gets is not
-stable. `Document`, `Engine`, `Encryption`, `InitialView`, `Signature`, `Limits`, `Merge` and
-`PageRanges` have no public fields. The
+stable. `Document`, `Engine`, `Encryption`, `InitialView`, `Signature`, `Limits`, `Merge`, `Sign`
+and `PageRanges` have no public fields. The
 traits `ResourceLoader`, `Signer`, `Timestamper` and `Revocation` get new methods only with a
 default implementation.
 

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Renders the corpus plain, encrypted, as PDF/A (1b, 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e, 4f), as PDF/UA-1
-# (also encrypted, once without and once with a user password) and as Factur-X invoices, the invoices also signed (with the test keys of tests/signing), the pages with raster images
+# (also encrypted, once without and once with a user password) and as Factur-X invoices, the
+# invoices also signed (with the test keys of tests/signing): when rendered, and afterwards by
+# `fagus sign`, as a PDF stored and signed later (Factur-X unsigned and signed already, PDF/A-1b,
+# PDF/UA-1 with an invisible signature, and with a visible one placed by `--sign-area`: Factur-X
+# as PDF/A-3a and PDF/UA-1, PDF/A-1b and 2b); the pages with raster images
 # also with their images as JPEGs (--image-quality 80: plain, as PDF/A-1b, 2b and 3u and as
 # PDF/UA-1), merges the PDF/UA-1 files with their links and tags (all of them into one, each
 # with its pages taken again, `--pages 1-,1`, into another, and each of more than one page from
@@ -154,11 +158,18 @@ for page in "$root"/tests/corpus/invoice/*.html; do
   echo "factur-x-signed $name $page"
   echo "factur-x-ua-signed $name $page"
   echo "1b-signed $name $page"
+  echo "factur-x-sign-existing $name $page"
+  echo "factur-x-signed-twice $name $page"
+  echo "1b-sign-existing $name $page"
+  echo "ua-sign-existing $name $page"
+  echo "factur-x-ua-sign-visible $name $page"
+  echo "1b-sign-visible $name $page"
+  echo "2b-sign-visible $name $page"
 done >> "$out/renders.txt"
 
 # shellcheck disable=SC2329 # run by xargs
 render() { # variant name page
-  local options=()
+  local options=() signing=()
   case $1 in
     plain) ;;
     encrypted) options=(--user-password user --owner-password owner --permissions print,copy) ;;
@@ -173,12 +184,38 @@ render() { # variant name page
     factur-x-signed) options=(--pdfa 3b --factur-x "$xml" --sign-p12 "$root/tests/signing/rsa.p12" --sign-reason Rechnung) ;;
     factur-x-ua-signed) options=(--pdfa 3a --accessible --factur-x "$xml" --sign-p12 "$root/tests/signing/ecdsa.p12") ;;
     1b-signed) options=(--pdfa 1b --sign-p12 "$root/tests/signing/rsa.p12") ;;
+    # Signed afterwards with `fagus sign`, as a PDF stored first.
+    factur-x-sign-existing)
+      options=(--pdfa 3b --factur-x "$xml")
+      signing=(--sign-p12 "$root/tests/signing/rsa.p12" --sign-reason Rechnung) ;;
+    factur-x-signed-twice)
+      options=(--pdfa 3b --factur-x "$xml" --sign-p12 "$root/tests/signing/rsa.p12")
+      signing=(--sign-p12 "$root/tests/signing/ecdsa.p12") ;;
+    1b-sign-existing)
+      options=(--pdfa 1b)
+      signing=(--sign-p12 "$root/tests/signing/rsa.p12") ;;
+    ua-sign-existing)
+      options=(--accessible)
+      signing=(--sign-p12 "$root/tests/signing/ecdsa.p12") ;;
+    # A visible signature, tagged in a PDF/UA-1 file, with an appearance as PDF/A asks.
+    factur-x-ua-sign-visible)
+      options=(--pdfa 3a --accessible --factur-x "$xml")
+      signing=(--sign-p12 "$root/tests/signing/rsa.p12" --sign-area "1,340,700,200,60") ;;
+    1b-sign-visible | 2b-sign-visible)
+      options=(--pdfa "${1%-sign-visible}")
+      signing=(--sign-p12 "$root/tests/signing/rsa.p12" --sign-area "1,340,700,200,60") ;;
     *) options=(--pdfa "$1") ;;
   esac
   # The root is tests/, so that pages may use the fonts and images next to the corpus.
   # shellcheck disable=SC2086 # FAGUS_OPTIONS is split into its options
   FAGUS_SIGN_PASSWORD=fagus-test-only "$fagus" render "$3" -o "$pdfs/$2.$1.pdf" --font-dir "$fonts" \
     --root "$root/tests" ${options[@]+"${options[@]}"} ${FAGUS_OPTIONS:-} 2> "$pdfs/$2.$1.log" || true
+  if [[ ${#signing[@]} -gt 0 && -f $pdfs/$2.$1.pdf ]]; then
+    mv "$pdfs/$2.$1.pdf" "$pdfs/$2.$1.unsigned"
+    FAGUS_SIGN_PASSWORD=fagus-test-only "$fagus" sign "$pdfs/$2.$1.unsigned" -o "$pdfs/$2.$1.pdf" \
+      "${signing[@]}" 2>> "$pdfs/$2.$1.log" || true
+    rm -f "$pdfs/$2.$1.unsigned"
+  fi
 }
 export -f render
 export fagus fonts root xml pdfs FAGUS_OPTIONS=${FAGUS_OPTIONS:-}
@@ -246,16 +283,18 @@ while read -r variant name _; do
       echo "$pdf" >> "$out/files.3a"
       echo "$pdf" >> "$out/files.ua1"
       echo "$pdf" >> "$out/files.invoices" ;;
-    factur-x-signed)
+    factur-x-signed | factur-x-sign-existing | factur-x-signed-twice)
       echo "$pdf" >> "$out/files.3b"
       echo "$pdf" >> "$out/files.invoices"
       echo "$pdf" >> "$out/files.signed" ;;
-    factur-x-ua-signed)
+    factur-x-ua-signed | factur-x-ua-sign-visible)
       echo "$pdf" >> "$out/files.3a"
       echo "$pdf" >> "$out/files.ua1"
       echo "$pdf" >> "$out/files.invoices"
       echo "$pdf" >> "$out/files.signed" ;;
-    1b-signed) echo "$pdf" >> "$out/files.1b"; echo "$pdf" >> "$out/files.signed" ;;
+    1b-signed | 1b-sign-existing | 1b-sign-visible) echo "$pdf" >> "$out/files.1b"; echo "$pdf" >> "$out/files.signed" ;;
+    2b-sign-visible) echo "$pdf" >> "$out/files.2b"; echo "$pdf" >> "$out/files.signed" ;;
+    ua-sign-existing) echo "$pdf" >> "$out/files.ua1"; echo "$pdf" >> "$out/files.signed" ;;
     *) echo "$pdf" >> "$out/files.$variant" ;;
   esac
 done < "$out/renders.txt"

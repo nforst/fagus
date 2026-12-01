@@ -311,6 +311,44 @@ Unknown PDF/A level '4z'. The levels are '1b', '2b', '2u', '2a', '3b', '3u', '3a
 `pdfA()` got a string that is not a level. It throws a `Fagus\Exception\InvalidArgumentException`
 when it is called, before anything is rendered. Pass one of the levels, or a `Conformance` case.
 
+### A binary that cannot sign finished PDFs
+
+```text
+The fagus binary `/usr/local/bin/fagus` (version 1.3.0) cannot sign finished PDFs, which needs version 1.4.0 or later. Install the binary of the package's release with `vendor/bin/fagus-install` (in Laravel: `php artisan fagus:install`), or point FAGUS_BINARY at the binary of version 1.4.0.
+```
+
+`Fagus::sign()` was rendered with a binary older than signing finished PDFs
+([pdf.md](pdf.md#sign-a-finished-pdf)). Nothing is sent to it, and it goes on rendering
+documents. Use the binary of the package's release.
+
+### A finished PDF cannot be signed
+
+```text
+the PDF's cross-reference sections could not be read
+```
+
+A `RenderException` from `Fagus::sign()`: the PDF is no PDF or damaged, or its cross-reference
+streams use another filter than Flate. `qpdf in.pdf out.pdf` writes it anew, which Fagus then
+reads, but only for a PDF that is not signed yet: writing a file anew breaks its signatures.
+
+```text
+the PDF is encrypted, and not with AES-256 and the passwords given
+```
+
+The password is wrong, or the PDF is encrypted with AES-128 or RC4, which Fagus cannot sign.
+`qpdf --password=… --encrypt --user-password=… --owner-password=… --bits=256 -- in.pdf out.pdf`
+encrypts it with AES-256 instead (for a PDF that is not signed yet).
+
+```text
+the permissions of the encrypted PDF do not allow adding a signature field: it needs its owner password
+```
+
+The user password opened the PDF, and its permissions forbid changing it or adding annotations,
+which a new signature field needs. Give the owner password. The other refusals say why: a
+missing password, a certification or a signature that allows no changes, a page tree whose counts
+are wrong, a page the area of a visible signature names that the PDF lacks
+([pdf.md](pdf.md#sign-a-finished-pdf)).
+
 ### A PDF cannot be merged
 
 ```text

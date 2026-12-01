@@ -7,6 +7,7 @@ mod merge;
 mod merge_command;
 mod request;
 mod sandbox;
+mod sign;
 mod worker;
 
 use std::io::Write as _;
@@ -150,6 +151,31 @@ enum Command {
         /// files is PDF/UA-1 then, which needs `--title`.
         #[arg(long)]
         keep_tags: bool,
+        #[command(flatten)]
+        limits: LimitArgs,
+        #[command(flatten)]
+        confinement: Confinement,
+    },
+    /// Signs a finished PDF file, made by Fagus or by another program, as an incremental update:
+    /// the file stays byte for byte the start of the signed one (docs/pdf.md#sign-a-finished-pdf).
+    Sign {
+        /// The PDF file to sign.
+        input: PathBuf,
+        /// The signed PDF file to write.
+        #[arg(short, long)]
+        output: PathBuf,
+        #[command(flatten)]
+        sign: Sign,
+        /// The user or the owner password of an encrypted PDF [default: the environment variable
+        /// `FAGUS_PDF_PASSWORD`].
+        #[arg(long)]
+        password: Option<String>,
+        /// Read the password of an encrypted PDF from this file (its first line).
+        #[arg(long, value_name = "FILE", conflicts_with = "password")]
+        password_file: Option<PathBuf>,
+        /// The time of signing, e.g. `2026-11-13T12:00:00Z` (default: now).
+        #[arg(long)]
+        time: Option<String>,
         #[command(flatten)]
         limits: LimitArgs,
         #[command(flatten)]
@@ -463,6 +489,7 @@ impl Output {
 
 /// Options of the digital signature.
 #[derive(clap::Args)]
+#[group(id = "signature")]
 #[allow(
     clippy::struct_field_names,
     reason = "the fields are named like their options"
@@ -493,8 +520,39 @@ struct Sign {
     sign_certify: Option<String>,
     /// Make the signature visible in the box of the element with this id: the element's
     /// content becomes the appearance of the signature field.
-    #[arg(long, value_name = "ID", requires = "sign_p12")]
+    #[arg(long, value_name = "ID", requires = "sign_p12", conflicts_with = "sign_area")]
     sign_element: Option<String>,
+    /// Make the signature visible in an area of a page: the page (from 1), and x, y, width and
+    /// height in points from its top left corner, separated by commas, like `1,380,40,180,50`.
+    #[arg(long, value_name = "PAGE,X,Y,W,H", requires = "sign_p12", value_parser = area)]
+    sign_area: Option<Area>,
+}
+
+/// An area of a page for a visible signature.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Area {
+    page: usize,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+fn area(text: &str) -> Result<Area, String> {
+    let wrong = || "expected the page, x, y, width and height, like `1,380,40,180,50`".to_owned();
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    let [page, x, y, width, height] = parts[..] else {
+        return Err(wrong());
+    };
+    let number = |text: &str| text.parse::<f32>().ok().filter(|number| number.is_finite());
+    let area = Area {
+        page: page.parse().ok().filter(|&page| page > 0).ok_or_else(wrong)?,
+        x: number(x).ok_or_else(wrong)?,
+        y: number(y).ok_or_else(wrong)?,
+        width: number(width).filter(|&width| width > 0.0).ok_or_else(wrong)?,
+        height: number(height).filter(|&height| height > 0.0).ok_or_else(wrong)?,
+    };
+    Ok(area)
 }
 
 impl Sign {
@@ -536,6 +594,16 @@ impl Sign {
         }
         if let Some(id) = self.sign_element {
             signature = signature.visible_on(id);
+        }
+        if let Some(Area {
+            page,
+            x,
+            y,
+            width,
+            height,
+        }) = self.sign_area
+        {
+            signature = signature.visible_at(page, x, y, width, height);
         }
         Ok(Some(signature))
     }
@@ -865,6 +933,71 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Sign {
+            input,
+            output,
+            sign,
+            password,
+            password_file,
+            time,
+            limits,
+            confinement,
+        } => {
+            confinement.limit()?;
+            if sign.sign_element.is_some() {
+                bail!("--sign-element needs the HTML of the document: fagus sign signs a finished PDF");
+            }
+            let Some(signature) = sign.signature()? else {
+                bail!("fagus sign needs --sign-p12");
+            };
+            let password = match password_file {
+                Some(path) => Some(
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                None => password.or_else(|| std::env::var("FAGUS_PDF_PASSWORD").ok()),
+            }
+            .filter(|password| !password.is_empty());
+            let data = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let mut signing = fagus::Sign::new(data, signature).limits(limits.limits());
+            if let Some(password) = password {
+                // Either password opens the PDF: it is tried as each.
+                signing = signing.encryption(
+                    fagus::Encryption::new()
+                        .user_password(password.clone())
+                        .owner_password(password),
+                );
+            }
+            if let Some(time) = time {
+                let Some(date) = request::date(&time) else {
+                    bail!(
+                        "invalid date `{time}`, expected e.g. 2026-11-13T12:00:00Z or 2026-11-13T14:00:00+02:00"
+                    );
+                };
+                signing = signing.time(date);
+            }
+            // Opened before the sandbox, which does not let the process create files; the PDF
+            // file is read already, so it reads none.
+            let path = output;
+            let output = Output::open(&path).with_context(|| format!("writing {}", path.display()))?;
+            confinement.enter(&sandbox::Policy {
+                read: Some(Vec::new()),
+                remove: output.directory().into_iter().collect(),
+            });
+            match signing.write() {
+                Ok(signed) => output
+                    .write(&signed.pdf)
+                    .with_context(|| format!("writing {}", path.display())),
+                Err(error) => {
+                    output.discard();
+                    Err(anyhow::Error::from(error).context(format!("signing {}", input.display())))
+                }
+            }
+        }
         Command::Worker {
             font_dirs,
             system_fonts,
@@ -1135,6 +1268,59 @@ mod tests {
     }
 
     #[test]
+    fn takes_the_options_of_signing_a_finished_pdf() {
+        let cli = Cli::try_parse_from([
+            "fagus",
+            "sign",
+            "invoice.pdf",
+            "-o",
+            "signed.pdf",
+            "--sign-p12",
+            "signing.p12",
+            "--sign-reason",
+            "Rechnung",
+            "--password-file",
+            "password.txt",
+            "--time",
+            "2026-11-29T12:00:00Z",
+        ])
+        .expect("parsed");
+        let Command::Sign {
+            input,
+            output,
+            sign,
+            password_file,
+            time,
+            ..
+        } = cli.command
+        else {
+            panic!("not sign");
+        };
+        assert_eq!(input, Path::new("invoice.pdf"));
+        assert_eq!(output, Path::new("signed.pdf"));
+        assert_eq!(sign.sign_p12.as_deref(), Some(Path::new("signing.p12")));
+        assert_eq!(sign.sign_reason.as_deref(), Some("Rechnung"));
+        assert_eq!(sign.sign_area, None);
+        assert_eq!(password_file.as_deref(), Some(Path::new("password.txt")));
+        assert_eq!(time.as_deref(), Some("2026-11-29T12:00:00Z"));
+        // One password, from the option or a file.
+        assert!(
+            Cli::try_parse_from([
+                "fagus",
+                "sign",
+                "a.pdf",
+                "-o",
+                "b.pdf",
+                "--password",
+                "x",
+                "--password-file",
+                "x.txt",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn takes_the_options_of_signatures() {
         let cli = Cli::try_parse_from([
             "fagus",
@@ -1173,6 +1359,55 @@ mod tests {
         // What the signature says needs a signature.
         assert!(
             Cli::try_parse_from(["fagus", "render", "a.html", "-o", "a.pdf", "--sign-reason", "x"]).is_err()
+        );
+        // An area of a page, for a finished PDF too; not with an element.
+        let signed = [
+            "fagus",
+            "sign",
+            "a.pdf",
+            "-o",
+            "b.pdf",
+            "--sign-p12",
+            "a.p12",
+            "--sign-area",
+        ];
+        let Command::Sign { sign, .. } = Cli::try_parse_from(signed.iter().chain(&["2, 380,40.5,180,50"]))
+            .expect("parsed")
+            .command
+        else {
+            panic!("not sign");
+        };
+        assert_eq!(
+            sign.sign_area,
+            Some(Area {
+                page: 2,
+                x: 380.0,
+                y: 40.5,
+                width: 180.0,
+                height: 50.0
+            })
+        );
+        for wrong in ["0,1,1,1,1", "1,1,1,0,1", "1,1,1,1", "1,inf,1,1,1", "1,a,1,1,1"] {
+            assert!(
+                Cli::try_parse_from(signed.iter().chain(&[wrong])).is_err(),
+                "{wrong}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "fagus",
+                "render",
+                "a.html",
+                "-o",
+                "a.pdf",
+                "--sign-p12",
+                "a.p12",
+                "--sign-element",
+                "signature",
+                "--sign-area",
+                "1,1,1,1,1"
+            ])
+            .is_err()
         );
     }
 

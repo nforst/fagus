@@ -22,6 +22,7 @@ mod missing_glyphs;
 mod palette_values;
 mod resources;
 mod sheets;
+mod sign;
 mod structure;
 mod svg_document;
 mod svg_geometry;
@@ -57,6 +58,7 @@ pub use layout_info::{Layout, LayoutBox, LayoutElement, LayoutPage, LayoutRow, R
 pub use limits::Limits;
 pub use merge::{Merge, merge};
 pub use resources::{BATCH, ResourceLoader};
+pub use sign::{Sign, sign};
 
 /// An error while rendering.
 #[derive(Debug, thiserror::Error)]
@@ -635,6 +637,14 @@ pub struct Output {
     pub pages: usize,
     pub diagnostics: Vec<Diagnostic>,
     pub timings: Timings,
+    /// Whether the PDF is encrypted: by [`Document::encrypt`], or as the PDF [`Sign`] signed
+    /// was.
+    pub encrypted: bool,
+    /// Whether the PDF has fields of an interactive form to fill in, signature fields aside: for
+    /// a render, whether [`Document::forms`] made fields of form controls (`false` for a
+    /// document without any, also with `forms(true)`); for [`Sign`], whether the PDF given has
+    /// such fields.
+    pub forms: bool,
     /// Where the elements with an `id` ended up, if the document asked for it with
     /// [`Document::report_layout`].
     pub layout: Option<Layout>,
@@ -1447,6 +1457,9 @@ impl Inner {
             );
             view
         });
+        let forms = fields
+            .iter()
+            .any(|field| !matches!(field.kind, fagus_pdf::FieldKind::Signature));
         let options = fagus_pdf::Options {
             conformance,
             attachments: input.attachments.clone(),
@@ -1513,6 +1526,8 @@ impl Inner {
             pages: page_count,
             diagnostics,
             timings,
+            encrypted: input.encryption.is_some(),
+            forms,
             layout,
             #[cfg(feature = "inspect")]
             inspection,

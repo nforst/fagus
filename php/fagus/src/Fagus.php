@@ -38,6 +38,23 @@ final class Fagus
     }
 
     /**
+     * A finished PDF to sign with `$signature`: a PDF file as a string, or a rendered {@see Pdf}.
+     * {@see self::signFile()} signs a file.
+     */
+    public static function sign(Pdf|string $pdf, Signature $signature): Sign
+    {
+        return Sign::of($pdf, $signature);
+    }
+
+    /**
+     * The PDF file at `$path`, read now, to sign with `$signature`.
+     */
+    public static function signFile(string $path, Signature $signature): Sign
+    {
+        return Sign::file($path, $signature);
+    }
+
+    /**
      * The engine documents render with unless one is given: the one set with
      * {@see self::useEngine()}, or one with the binary from FAGUS_BINARY, the installer or the
      * PATH.

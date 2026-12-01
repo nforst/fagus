@@ -29,6 +29,7 @@ ends the worker with exit code 1 and the reason on its error output.
 | `H` hello | worker → caller | `protocol`, `version`, `sandbox` | – |
 | `R` render | caller → worker | the document, see below | HTML, stylesheets, resources, attachments, invoice XML |
 | `M` merge | caller → worker | the PDFs and their pages, see [Merging](#merging) | the PDFs |
+| `G` sign | caller → worker | the PDF and its signature, see [Signing a finished PDF](#signing-a-finished-pdf) | the PDF, the files of the signature |
 | `?` ask | worker → caller | `id`, `url` | – |
 | `r` resource | caller → worker | `found` | the resource, if found |
 | `Q` ask for many | worker → caller | `id`, `urls` | – |
@@ -402,6 +403,55 @@ that cannot merge. The PHP package refuses to merge with a binary older than 1.2
 `EngineException`, before it sends anything, and to keep links or tags with a binary older than
 1.3.0.
 
+### Signing a finished PDF
+
+The caller sends `G` to sign a finished PDF as it is, as an incremental update (see
+[pdf.md](pdf.md#sign-a-finished-pdf) for what is kept and when a PDF is refused). The worker asks
+what the signature needs with `S`, `T` and `V`, as for `R` ([Signatures](#signatures)), and
+answers with `P` or `E`. The header of `G`; fields other than `id`, `pdf` and `signature` may be
+left out:
+
+```json
+{
+  "id": 3,
+  "pdf": 0,
+  "signature": {
+    "pkcs12": 1,
+    "password": "secret",
+    "reason": "Rechnung",
+    "area": { "page": 1, "x": 380, "y": 40, "width": 180, "height": 50 }
+  },
+  "password": "öffnen",
+  "memoryBudget": 1073741824,
+  "timeLimit": 54000,
+  "blobs": [48213, 2547]
+}
+```
+
+- `pdf`: the data block of the PDF.
+- `signature`: as for `R`, with every field but `element`, which needs the HTML of a document and
+  is answered with `E`. Without `area` the signature is invisible.
+- `password`: the user or the owner password of an encrypted PDF; either opens it, but only the
+  owner password signs one whose permissions forbid adding form fields.
+- `memoryBudget`, `timeLimit`: as for `R`; the PDF and what its streams decode to count against
+  the budget, and the time runs while the caller answers `S`, `T` and `V`.
+
+The header of `P` has `id`, `pages` (of the PDF), an empty `diagnostics`, `timings` with only
+`pdf`, `signed` (`true`), `encrypted` (whether the PDF is encrypted, as the PDF given was; a
+password given for a PDF without encryption is not used), `forms` (whether its form has fields to
+fill in besides the signature fields, which the PDF given had: unlike the `P` of `R`, whose
+`forms` says that the request asked for `forms: true`), `rss` and `maxRss`. `E` has `id`, `message` and `diagnostics`, which is empty but for `limit.memory` or
+`limit.time`. The messages say why: `the PDF is encrypted, and its password was not given`,
+`the permissions of the encrypted PDF do not allow adding a signature field: it needs its owner
+password`, `the PDF is certified to allow no changes, so it cannot be signed again`, `the area of the
+signature is not on a page of the PDF (page 3)`, ``the PDF's cross-reference sections could not
+be read``.
+
+`G` was added in 1.4.0. A worker of an older release answers it as a message of an unknown type,
+with an `E` without `id`, and goes on with the next request. A caller should look at the
+`version` of `H` before it sends `G`. The PHP package refuses to sign with a binary older than
+1.4.0 with an `EngineException`, before it sends anything.
+
 ### Fonts
 
 `F` adds a font to the worker for all later documents; the worker answers with `K` and the number
@@ -456,3 +506,4 @@ binary older than that ignores the fields and answers the messages with an `E` w
 | `view` | `R` | 1.2.0 |
 | the message `M` (merge), answered with `P` or `E` | `M` | 1.2.0 |
 | `keepLinks`, `keepTags` | `M` | 1.3.0 |
+| the message `G` (sign a finished PDF), answered with `P` or `E` | `G` | 1.4.0 |

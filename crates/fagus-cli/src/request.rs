@@ -69,7 +69,7 @@ struct Request {
 /// The digital signature of a render request.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SignatureRequest {
+pub(crate) struct SignatureRequest {
     /// The data block of a PKCS#12 file.
     #[serde(default)]
     pkcs12: Option<usize>,
@@ -96,7 +96,7 @@ struct SignatureRequest {
     certify: Option<String>,
     /// The `id` of the element in whose box the signature shows.
     #[serde(default)]
-    element: Option<String>,
+    pub(crate) element: Option<String>,
     /// The area of a page in which the signature shows.
     #[serde(default)]
     area: Option<Area>,
@@ -525,8 +525,8 @@ fn document(
     Ok(document)
 }
 
-/// The signature of a render request.
-fn signature(
+/// The signature of a render or a sign request.
+pub(crate) fn signature(
     caller: Option<&Arc<dyn Caller>>,
     id: u64,
     request: SignatureRequest,

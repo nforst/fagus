@@ -1084,7 +1084,8 @@ Rendering fails with ``the document has no element with the id `signature` for t
 if there is no such element, and with ``the element for the signature has no box to show it in``
 if it is not rendered (`display: none`) or transformed. An element broken across pages gets a
 widget on each page, all of one field. Positioned descendants with a `z-index` of their own are
-painted with their stacking context, on the page. On the command line, `--sign-element signature`.
+painted with their stacking context, on the page. On the command line, `--sign-element signature`
+or `--sign-area 1,340,700,200,60`.
 
 ### Long-term signatures (PAdES B-LT and B-LTA)
 
@@ -1226,12 +1227,88 @@ timestamp of the signature and fails with ``the timestamp is not one of this sig
 not. It reserves 12 KiB for the token; should an authority's be larger, it signs once more with
 room for it, so the callbacks may be called twice for one document.
 
+### Sign a finished PDF
+
+`Fagus::sign()` signs a PDF that is finished already, made by Fagus earlier or by any other
+program: an invoice stored when it was issued and signed later, once the key is at hand, or a PDF
+from another system that must leave signed. The PDF is signed as it is, as an incremental update:
+its bytes stay the start of the signed file, so a hash or an archive copy of it still matches what
+the signature covers.
+
+```php
+use Fagus\Fagus;
+use Fagus\Signature;
+
+$signature = Signature::fromPkcs12('/run/secrets/signing.p12', $password)->reason('Rechnung');
+
+Fagus::sign($storedPdf, $signature)->save('invoice-signed.pdf');       // PDF bytes or a Pdf
+Fagus::signFile('storage/invoice.pdf', $signature)->save('signed.pdf'); // a file, read now
+```
+
+Everything of [Sign the PDF](#sign-the-pdf) applies: PAdES B-B to B-LTA, a key in a PKCS#12 file
+or one the caller holds (`withSigner()`), timestamps, validation data and certification. What
+differs:
+
+- **The PDF stays as it is.** Its pages, links, form fields, tags, attachments (the invoice XML
+  of Factur-X) and metadata are kept; a PDF/A stays the PDF/A of its level and a PDF/UA stays
+  PDF/UA, with the signature invisible or visible. In a tagged PDF a visible signature is tagged
+  as PDF/UA requires of form fields (ISO 14289-1, 7.18): a `Form` element at the end of the
+  document's structure holds it, and readers that do not see it get the description
+  "Signature".
+- **A visible signature shows in an area of a page.** `visibleAt($page, $x, $y, $width, $height)`
+  places it in points from the top left corner of the page as it shows, whatever the page's
+  rotation or `/UserUnit`. `visibleOn()` needs the HTML of a document to find the element in, so
+  a finished PDF refuses it. A signature without either is invisible. Either way it is a new
+  field, `Signature1` (or with the first number that no field of the form has): an empty
+  signature field the PDF has already is left as it is.
+- **A PDF signed already gets another signature** beside the ones it has, which stay valid, as for
+  an invoice the issuer signed and an approver signs again. A PDF certified to allow no changes
+  (`Certification::NoChanges`) is refused, as is one that a signature locks against changes
+  (PDF 2.0: `/P 1` in the lock of a signed field or in the `FieldMDP` reference of its
+  signature), and `certify()` for a PDF signed or certified already: a certification must be the
+  first signature. A certification or a lock that cannot be read refuses the PDF too, rather than
+  break it.
+- **An encrypted PDF needs one of its passwords**, the user or the owner password:
+  `->password($password)`, unless it opens without one (its user password is empty). The signed
+  PDF keeps its encryption and its permissions. A signature
+  adds a form field, which the permissions of the PDF may forbid (they must allow changing it
+  and adding annotations, bits 4 and 6 of `/P`): then only the owner password signs it. Only PDFs
+  encrypted with AES-256, as Fagus and current programs encrypt them, can be signed, not those
+  with AES-128 or RC4.
+
+The same size and time limits apply as to a merge: the PDF, and what its streams decode to, count
+against the memory budget, and the time limit is checked as the PDF is read. Cross-reference
+tables and streams and object streams are read, compressed with Flate with or without a
+predictor; the page tree is walked, page by page. A PDF that cannot be signed throws a
+`RenderException` that says why:
+
+| Message | Why |
+|---|---|
+| ``the PDF's cross-reference sections could not be read`` | It is no PDF or it is damaged, or its cross-reference streams use another filter than Flate |
+| `the PDF is encrypted, and its password was not given` | `password()` is missing, and the PDF does not open without one |
+| `the PDF is encrypted, and not with AES-256 and the passwords given` | `password()` is wrong, or the PDF is encrypted with AES-128 or RC4, which Fagus cannot sign |
+| `the permissions of the encrypted PDF do not allow adding a signature field: it needs its owner password` | The user password opened it, and its permissions forbid changing it or adding annotations |
+| `the PDF is certified to allow no changes, so it cannot be signed again` | A certification of `NoChanges` |
+| `a signature of the PDF locks it against changes, so it cannot be signed again` | A signed field whose lock, or whose signature's `FieldMDP` reference, has `/P 1` |
+| `the certification of the PDF cannot be read` | Its permissions name a certification without a `DocMDP` reference or with a `/P` that is none |
+| `the PDF is certified already` | `certify()` for a PDF with a certification |
+| `a certification signature must be the first signature of the PDF` | `certify()` for a PDF signed already |
+| ``a signature can only show in an element of HTML Fagus renders: give an area of a page instead`` | `visibleOn()` |
+| `the area of the signature is not on a page of the PDF (page 3)` | `visibleAt()` names a page the PDF lacks |
+| `the boxes of the page are too large for a visible signature (beyond ±16,777,216 units)` | A media or crop box beyond 2^24 units, where numbers no longer keep whole units; pages are up to 14,400 units (ISO 32000-1, Annex C), larger ones in larger units (`/UserUnit`) |
+| `the page tree of the PDF is inconsistent: a node has 3 pages under it, but /Count 2` | Readers would not agree which page is which; a page or a node twice, or a tree nested more than 64 deep, is refused too |
+| `the structure tree of the PDF has no element to tag the visible signature in` | A tagged PDF whose structure tree a visible signature cannot be added to (its root is in the catalog and has several elements); sign it invisibly |
+
+Signing a finished PDF needs a binary of 1.4.0 or later; on the command line it is `fagus sign`
+([cli.md](cli.md#sign-a-pdf-file)), in Rust `fagus::sign` ([rust.md](rust.md#sign-a-finished-pdf)),
+and in Laravel `Fagus::sign()` returns a `PendingSign` ([laravel.md](laravel.md#sign-a-finished-pdf)).
+
 ### On the command line and in Rust
 
 `fagus render --sign-p12 signing.p12` signs with a PKCS#12 file; the password comes from the
 environment variable `FAGUS_SIGN_PASSWORD` or a file (`--sign-password-file`), not from the
 command line, where other users of the machine could read it (see [cli.md](cli.md)).
-`--sign-certify` and `--sign-element` certify and place the signature. The command line does not
+`--sign-certify` certifies the signature, `--sign-element` and `--sign-area` place it. The command line does not
 timestamp and adds no validation data. In Rust, `Document::sign` takes a `fagus::Signature`,
 with the traits `Signer`, `Timestamper` and `Revocation` for keys, authorities and responders
 outside (see [rust.md](rust.md)).
