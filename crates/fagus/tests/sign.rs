@@ -614,6 +614,98 @@ fn respects_certifications_and_locks_however_they_are_written() {
 }
 
 #[test]
+fn counts_the_pages_through_the_page_tree() {
+    let page = |parent: u32| {
+        format!("<< /Type /Page /Parent {parent} 0 R /MediaBox [0 0 200 200] /Resources << >> >>")
+    };
+    // Two nodes of two pages each: the third page is the first of the second node.
+    let tree = |first: &str, second: &str, root: &str| {
+        handmade(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            root,
+            first,
+            second,
+            &page(3),
+            &page(3),
+            &page(4),
+            &page(4),
+        ])
+    };
+    let pdf = tree(
+        "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 2 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [7 0 R 8 0 R] /Count 2 >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 4 >>",
+    );
+    let output = Sign::new(pdf.clone(), signature().visible_at(3, 10.0, 10.0, 50.0, 20.0))
+        .time(CREATED)
+        .write()
+        .expect("signed");
+    assert_eq!(output.pages, 4);
+    let update = String::from_utf8_lossy(&output.pdf[pdf.len()..]).into_owned();
+    assert!(update.contains("/P 7 0 R"), "{update}");
+    verified(&output.pdf);
+
+    for (pdf, expected) in [
+        // A node that counts one page less than it has: readers would put page 3 elsewhere.
+        (
+            tree(
+                "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 1 >>",
+                "<< /Type /Pages /Parent 2 0 R /Kids [7 0 R 8 0 R] /Count 2 >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 3 >>",
+            ),
+            "inconsistent",
+        ),
+        // A negative count, and one of more pages than there are.
+        (
+            tree(
+                "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 2 >>",
+                "<< /Type /Pages /Parent 2 0 R /Kids [7 0 R 8 0 R] /Count 2 >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count -4 >>",
+            ),
+            "inconsistent",
+        ),
+        (
+            tree(
+                "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 2 >>",
+                "<< /Type /Pages /Parent 2 0 R /Kids [7 0 R 8 0 R] /Count 2 >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 4000000000 >>",
+            ),
+            "inconsistent",
+        ),
+        // A node that is its own kid, and pages under two nodes.
+        (
+            tree(
+                "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 3 0 R] /Count 2 >>",
+                "<< /Type /Pages /Parent 2 0 R /Kids [7 0 R 8 0 R] /Count 2 >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 4 >>",
+            ),
+            "twice",
+        ),
+        (
+            tree(
+                "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 2 >>",
+                "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 2 >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 4 >>",
+            ),
+            "twice",
+        ),
+    ] {
+        let error = sign_error(sign(&pdf, signature()));
+        assert!(error.contains(expected), "{error}");
+    }
+
+    // A tree of 100 nodes, each the only kid of the one before.
+    let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_owned()];
+    for node in 2..102 {
+        objects.push(format!("<< /Type /Pages /Kids [{} 0 R] /Count 1 >>", node + 1));
+    }
+    objects.push(page(101));
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let error = sign_error(sign(&handmade(&objects), signature()));
+    assert!(error.contains("nested too deeply"), "{error}");
+}
+
+#[test]
 fn signs_encrypted_pdfs_with_one_of_their_passwords() {
     let encryption = Encryption::new().user_password("öffnen").owner_password("ändern");
     let pdf = render(invoice().encrypt(encryption.clone()));

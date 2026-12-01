@@ -93,15 +93,9 @@ impl Prepared {
 /// Width of each number of the byte range placeholder.
 const RANGE_DIGITS: usize = 10;
 
-/// The number of pages of `file` (`/Count` of its page tree).
+/// The number of pages of `file`, through its page tree (see [`File::pages`]).
 pub(crate) fn page_count(file: &File<'_>) -> Result<usize, String> {
-    let catalog = file.catalog()?;
-    let pages = parse::entry(&catalog, "/Pages")
-        .and_then(reference)
-        .ok_or("the PDF has no pages")?;
-    parse::entry(&file.dictionary(pages)?, "/Count")
-        .and_then(|count| count.trim().parse().ok())
-        .ok_or_else(|| "the PDF's number of pages cannot be read".to_owned())
+    Ok(file.pages(&file.catalog()?, None)?.0)
 }
 
 /// An update being made: the objects that change and the new ones, by number.
@@ -311,11 +305,18 @@ pub(crate) fn prepare(
         // empty appearance (which PDF/A-1 requires of every field).
         let (first_page, page, rect) = match fields.area {
             None => {
-                let number = file.first_page(&catalog)?;
-                (number, file.dictionary(number)?, [0.0; 4])
+                let page = file.pages(&catalog, Some(0))?.1.ok_or("the PDF has no pages")?;
+                (page.number, page.dictionary, [0.0; 4])
             }
             Some(area) => {
-                let page = file.page(&catalog, area.page)?;
+                let not_on_a_page = || {
+                    format!(
+                        "the area of the signature is not on a page of the PDF (page {})",
+                        area.page
+                    )
+                };
+                let index = area.page.checked_sub(1).ok_or_else(not_on_a_page)?;
+                let page = file.pages(&catalog, Some(index))?.1.ok_or_else(not_on_a_page)?;
                 let rect = page.rect(area)?;
                 (page.number, page.dictionary, rect)
             }
@@ -706,6 +707,53 @@ fn items(array: &str) -> Option<Vec<&str>> {
 pub(crate) struct Page {
     pub(crate) number: u32,
     pub(crate) dictionary: String,
+    inherited: Inherited,
+    /// `/UserUnit`, as it is written.
+    user_unit: Option<String>,
+}
+
+impl Page {
+    /// The rectangle of `area` in the page's user space, as `/Rect` takes it.
+    pub(crate) fn rect(&self, area: Area) -> Result<[f32; 4], String> {
+        let unreadable = |what: &str| format!("the {what} of page {} cannot be read", area.page);
+        let media = self
+            .inherited
+            .media
+            .as_deref()
+            .ok_or("the page has no media box")?;
+        let shown = match &self.inherited.crop {
+            Some(crop) => rectangle(crop).ok_or_else(|| unreadable("crop box"))?,
+            None => rectangle(media).ok_or_else(|| unreadable("media box"))?,
+        };
+        let rotate = self.inherited.rotate.as_deref().map_or(Some(0.0), |rotate| {
+            rotate
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|rotate| rotate.is_finite() && rotate % 90.0 == 0.0)
+        });
+        let rotate = rotate.ok_or_else(|| unreadable("rotation"))?;
+        let user_unit = match &self.user_unit {
+            Some(unit) => unit
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|unit| unit.is_finite() && *unit > 0.0)
+                .ok_or_else(|| unreadable("user unit"))?,
+            None => 1.0,
+        };
+        let turns = u8::try_from((rotate / 90.0).rem_euclid(4.0) as i64).unwrap_or(0);
+        Geometry {
+            shown,
+            quarter_turns: turns,
+            user_unit,
+        }
+        .rect(area)
+    }
+}
+
+/// Where a page shows its user space.
+struct Geometry {
     /// The box the page shows (`/CropBox`, else `/MediaBox`), in its user space.
     shown: [f32; 4],
     /// `/Rotate`, in quarter turns clockwise.
@@ -714,9 +762,9 @@ pub(crate) struct Page {
     user_unit: f32,
 }
 
-impl Page {
+impl Geometry {
     /// The rectangle of `area` in the page's user space, as `/Rect` takes it.
-    pub(crate) fn rect(&self, area: Area) -> Result<[f32; 4], String> {
+    fn rect(&self, area: Area) -> Result<[f32; 4], String> {
         if !(area.width > 0.0 && area.height > 0.0 && area.x.is_finite() && area.y.is_finite()) {
             return Err("the area of the signature is empty".to_owned());
         }
@@ -1223,109 +1271,100 @@ impl<'a> File<'a> {
         }
     }
 
-    /// Page `index` (from 1), through the page tree, with the boxes and rotation it inherits.
-    pub(crate) fn page(&self, catalog: &str, index: usize) -> Result<Page, String> {
-        let unreadable = || "the page tree cannot be read".to_owned();
-        let mut node = parse::entry(catalog, "/Pages")
+    /// The number of pages, walked through the page tree, and page `index` (from 0) with what it
+    /// inherits, if `index` is given and the PDF has it. A page tree with a node twice (in a loop
+    /// or under two parents), nested deeper than [`MAX_PAGE_DEPTH`], or with a node whose
+    /// `/Count` is not the number of pages under it cannot be read: readers would not agree on
+    /// its pages.
+    pub(crate) fn pages(&self, catalog: &str, index: Option<usize>) -> Result<(usize, Option<Page>), String> {
+        let root = parse::entry(catalog, "/Pages")
             .and_then(reference)
             .ok_or("the PDF has no pages")?;
-        let mut remaining = index
-            .checked_sub(1)
-            .ok_or("the area of the signature is not on a page")?;
-        let (mut media, mut crop, mut rotate) = (None, None, None);
-        for _ in 0..64 {
-            let dictionary = self.dictionary(node)?;
-            let value = |key: &str| -> Result<Option<String>, String> {
-                match parse::entry(&dictionary, key).map(str::trim) {
-                    None => Ok(None),
-                    Some(value) => match reference(value) {
-                        Some(number) => self.body(number).map(Some),
-                        None => Ok(Some(value.to_owned())),
-                    },
-                }
-            };
-            media = value("/MediaBox")?.or(media);
-            crop = value("/CropBox")?.or(crop);
-            rotate = value("/Rotate")?.or(rotate);
-            if parse::entry(&dictionary, "/Type").is_some_and(|kind| kind.trim() == "/Page") {
-                if remaining > 0 {
-                    break;
-                }
-                let shown = crop
-                    .as_deref()
-                    .and_then(rectangle)
-                    .or_else(|| media.as_deref().and_then(rectangle))
-                    .ok_or("the page has no media box")?;
-                let turns = rotate
-                    .as_deref()
-                    .and_then(|rotate| rotate.trim().parse::<i64>().ok())
-                    .unwrap_or(0)
-                    .rem_euclid(360)
-                    / 90;
-                let user_unit = parse::entry(&dictionary, "/UserUnit")
-                    .and_then(|unit| unit.trim().parse::<f32>().ok())
-                    .filter(|unit| *unit > 0.0)
-                    .unwrap_or(1.0);
-                return Ok(Page {
-                    number: node,
-                    dictionary,
-                    shown,
-                    quarter_turns: u8::try_from(turns).unwrap_or(0),
-                    user_unit,
-                });
-            }
-            let kids = parse::entry(&dictionary, "/Kids").ok_or("a page tree node has no kids")?;
-            let tokens: Vec<&str> = kids
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .split_whitespace()
-                .collect();
-            let mut next = None;
-            for kid in tokens.chunks(3) {
-                let kid = reference(&kid.join(" ")).ok_or_else(unreadable)?;
-                let kid_dictionary = self.dictionary(kid)?;
-                let count =
-                    if parse::entry(&kid_dictionary, "/Type").is_some_and(|kind| kind.trim() == "/Pages") {
-                        parse::entry(&kid_dictionary, "/Count")
-                            .and_then(|count| count.trim().parse::<usize>().ok())
-                            .ok_or_else(unreadable)?
-                    } else {
-                        1
-                    };
-                if remaining < count {
-                    next = Some(kid);
-                    break;
-                }
-                remaining -= count;
-            }
-            match next {
-                Some(kid) => node = kid,
-                None => break,
-            }
-        }
-        Err(format!(
-            "the area of the signature is not on a page of the PDF (page {index})"
-        ))
+        let mut walk = Walk {
+            seen: std::collections::HashSet::new(),
+            count: 0,
+            index,
+            found: None,
+        };
+        let count = self.walk(root, 0, &Inherited::default(), &mut walk)?;
+        Ok((count, walk.found))
     }
 
-    /// The number of the first page, through the page tree.
-    pub(crate) fn first_page(&self, catalog: &str) -> Result<u32, String> {
-        let mut node = parse::entry(catalog, "/Pages")
-            .and_then(reference)
-            .ok_or("the PDF has no pages")?;
-        for _ in 0..64 {
-            let dictionary = self.dictionary(node)?;
-            if parse::entry(&dictionary, "/Type").is_some_and(|kind| kind.trim() == "/Page") {
-                return Ok(node);
-            }
-            let kids = parse::entry(&dictionary, "/Kids").ok_or("a page tree node has no kids")?;
-            let first = kids.trim().trim_start_matches('[');
-            let end = first.find('R').ok_or("the PDF has no pages")?;
-            node = reference(&first[..=end]).ok_or("the page tree cannot be read")?;
+    /// Walks the page tree from `node`, at `depth`, with what it inherits; the number of pages
+    /// under it.
+    fn walk(&self, node: u32, depth: usize, inherited: &Inherited, walk: &mut Walk) -> Result<usize, String> {
+        if depth > MAX_PAGE_DEPTH {
+            return Err("the page tree of the PDF is nested too deeply".to_owned());
         }
-        Err("the page tree is too deep".to_owned())
+        if !walk.seen.insert(node) {
+            return Err("the page tree of the PDF cannot be read: it has a page or a node twice".to_owned());
+        }
+        let dictionary = self.dictionary(node)?;
+        let value = |key: &str| -> Result<Option<String>, String> {
+            parse::entry(&dictionary, key).map_or(Ok(None), |value| self.resolve(value))
+        };
+        let inherited = Inherited {
+            media: value("/MediaBox")?.or_else(|| inherited.media.clone()),
+            crop: value("/CropBox")?.or_else(|| inherited.crop.clone()),
+            rotate: value("/Rotate")?.or_else(|| inherited.rotate.clone()),
+        };
+        let kind = parse::entry(&dictionary, "/Type").map(str::trim);
+        let kids = parse::entry(&dictionary, "/Kids");
+        if kind == Some("/Page") || kind != Some("/Pages") && kids.is_none() {
+            if walk.index == Some(walk.count) {
+                walk.found = Some(Page {
+                    number: node,
+                    user_unit: parse::entry(&dictionary, "/UserUnit").map(|unit| unit.trim().to_owned()),
+                    dictionary,
+                    inherited,
+                });
+            }
+            walk.count += 1;
+            return Ok(1);
+        }
+        let unreadable = || "the page tree of the PDF cannot be read".to_owned();
+        let kids = self
+            .resolve(kids.ok_or_else(unreadable)?)?
+            .and_then(|kids| references(&kids))
+            .ok_or_else(unreadable)?;
+        let mut count = 0;
+        for kid in kids {
+            count += self.walk(kid, depth + 1, &inherited, walk)?;
+        }
+        let declared =
+            parse::entry(&dictionary, "/Count").and_then(|count| count.trim().parse::<usize>().ok());
+        if declared != Some(count) {
+            return Err(format!(
+                "the page tree of the PDF is inconsistent: a node has {count} pages under it, but {}",
+                declared.map_or_else(
+                    || "no /Count that says so".to_owned(),
+                    |declared| format!("/Count {declared}")
+                )
+            ));
+        }
+        Ok(count)
     }
+}
+
+/// How deeply page trees may nest: far more than files have (a balanced tree of 10 kids a node
+/// holds a million pages in 6 levels).
+const MAX_PAGE_DEPTH: usize = 64;
+
+/// The page tree as [`File::pages`] walks it: the nodes seen, the pages so far, and the page
+/// looked for.
+struct Walk {
+    seen: std::collections::HashSet<u32>,
+    count: usize,
+    index: Option<usize>,
+    found: Option<Page>,
+}
+
+/// What a page inherits from the nodes above it (ISO 32000-1, §7.7.3.4).
+#[derive(Clone, Default)]
+struct Inherited {
+    media: Option<String>,
+    crop: Option<String>,
+    rotate: Option<String>,
 }
 
 /// Reads a cross-reference table from `position` (after `xref`) and returns its trailer.
@@ -1609,12 +1648,10 @@ fn numbers(text: &str) -> Option<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Area, Page};
+    use super::{Area, Geometry};
 
-    fn page(quarter_turns: u8, user_unit: f32) -> Page {
-        Page {
-            number: 1,
-            dictionary: String::new(),
+    fn page(quarter_turns: u8, user_unit: f32) -> Geometry {
+        Geometry {
             shown: [0.0, 0.0, 200.0, 100.0],
             quarter_turns,
             user_unit,

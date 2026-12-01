@@ -1017,7 +1017,13 @@ mod tests {
         assert!(form.contains("/SigFlags 3"), "{form}");
         assert!(catalog.contains("/Extensions<</ESIC<</BaseVersion/1.7/ExtensionLevel 2>>>>"));
         let page = file
-            .dictionary(file.first_page(&catalog).expect("page"))
+            .dictionary(
+                file.pages(&catalog, Some(0))
+                    .expect("pages")
+                    .1
+                    .expect("page")
+                    .number,
+            )
             .expect("page");
         let annotations = parse::entry(&page, "/Annots").expect("annotations");
         // The link and the signature.
@@ -1061,7 +1067,11 @@ mod tests {
                 update::reference(parse::entry(&file.trailer, "/Root").expect("root")).expect("reference"),
             )
             .expect("catalog");
-        let second = file.page(&catalog, 2).expect("second page");
+        let second = file
+            .pages(&catalog, Some(1))
+            .expect("pages")
+            .1
+            .expect("second page");
         let media = parse::entry(&second.dictionary, "/MediaBox")
             .expect("media box")
             .to_owned();
