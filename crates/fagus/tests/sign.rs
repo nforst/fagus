@@ -650,6 +650,78 @@ fn refuses_boxes_and_units_that_are_no_finite_numbers() {
 }
 
 #[test]
+fn tags_a_visible_signature_of_a_tagged_pdf() {
+    let pdf = render(invoice().accessible());
+    let output = Sign::new(pdf.clone(), signature().visible_at(1, 380.0, 40.0, 180.0, 50.0))
+        .time(CREATED)
+        .write()
+        .expect("signed");
+    verified(&output.pdf);
+    qpdf_check(&output.pdf);
+    let update = String::from_utf8_lossy(&output.pdf[pdf.len()..]).into_owned();
+    // The widget with a description and its key in the parent tree, in a `Form` element.
+    assert!(update.contains("/TU(Signature)/StructParent "), "{update}");
+    assert!(update.contains("/Type/StructElem/S/Form/P "), "{update}");
+    assert!(update.contains("/K<</Type/OBJR/Obj "), "{update}");
+    assert!(update.contains("/ParentTreeNextKey "), "{update}");
+    // An invisible signature stays out of the structure.
+    let output = sign(&pdf, signature()).expect("signed");
+    let update = String::from_utf8_lossy(&output[pdf.len()..]).into_owned();
+    assert!(!update.contains("/S/Form") && !update.contains("/TU"), "{update}");
+
+    // Two elements at the top and a parent tree of two leaves, without the next key: the element
+    // goes under the root, its key after the last, in a leaf of its own.
+    let tagged = |root: &str, tree: &str| {
+        handmade(&[
+            &format!("<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot {root} >>"),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /StructParents 0 >>",
+            "<< /Type /StructTreeRoot /K [5 0 R 6 0 R] /ParentTree 7 0 R >>",
+            "<< /Type /StructElem /S /P /P 4 0 R /Pg 3 0 R /K 0 >>",
+            "<< /Type /StructElem /S /P /P 4 0 R /Pg 3 0 R /K [1 << /Type /MCR /MCID 2 >>] >>",
+            tree,
+            "<< /Limits [0 0] /Nums [0 [5 0 R 6 0 R 6 0 R]] >>",
+            "<< /Limits [3 5] /Nums [3 5 0 R 5 [6 0 R]] >>",
+        ])
+    };
+    let pdf = tagged("4 0 R", "<< /Kids [8 0 R 9 0 R] >>");
+    let signed = sign(&pdf, signature().visible_at(1, 10.0, 10.0, 50.0, 20.0)).expect("signed");
+    verified(&signed);
+    qpdf_check(&signed);
+    let update = String::from_utf8_lossy(&signed[pdf.len()..]).into_owned();
+    // The signature is 10, its widget 11, the element 12 and the new leaf 13.
+    assert!(update.contains("<< /Kids[8 0 R 9 0 R 13 0 R]>>"), "{update}");
+    assert!(update.contains("<</Limits[6 6]/Nums[6 12 0 R]>>"), "{update}");
+    assert!(
+        update.contains("/K[5 0 R 6 0 R 12 0 R]/ParentTree 7 0 R /ParentTreeNextKey 7>>"),
+        "{update}"
+    );
+    assert!(
+        update.contains("/S/Form/P 4 0 R/Pg 3 0 R/K<</Type/OBJR/Obj 11 0 R"),
+        "{update}"
+    );
+    assert!(
+        update.contains("/StructParents 0 /Annots[11 0 R]/Tabs/S>>"),
+        "{update}"
+    );
+    assert!(update.contains("/TU(Signature)/StructParent 6/"), "{update}");
+
+    // Keys out of order, and a root in the catalog with no element to add to: refused.
+    let pdf = tagged("4 0 R", "<< /Nums [3 5 0 R 1 6 0 R] >>");
+    let error = sign_error(sign(&pdf, signature().visible_at(1, 10.0, 10.0, 50.0, 20.0)));
+    assert!(
+        error.contains("parent tree of the PDF's structure cannot be read"),
+        "{error}"
+    );
+    let pdf = tagged("<< /Type /StructTreeRoot /K [5 0 R 6 0 R] >>", "<< >>");
+    let error = sign_error(sign(&pdf, signature().visible_at(1, 10.0, 10.0, 50.0, 20.0)));
+    assert!(
+        error.contains("no element to tag the visible signature in"),
+        "{error}"
+    );
+}
+
+#[test]
 fn counts_the_pages_through_the_page_tree() {
     let page = |parent: u32| {
         format!("<< /Type /Page /Parent {parent} 0 R /MediaBox [0 0 200 200] /Resources << >> >>")

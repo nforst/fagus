@@ -1361,7 +1361,16 @@ mod tests {
             Cli::try_parse_from(["fagus", "render", "a.html", "-o", "a.pdf", "--sign-reason", "x"]).is_err()
         );
         // An area of a page, for a finished PDF too; not with an element.
-        let signed = ["fagus", "sign", "a.pdf", "-o", "b.pdf", "--sign-p12", "a.p12", "--sign-area"];
+        let signed = [
+            "fagus",
+            "sign",
+            "a.pdf",
+            "-o",
+            "b.pdf",
+            "--sign-p12",
+            "a.p12",
+            "--sign-area",
+        ];
         let Command::Sign { sign, .. } = Cli::try_parse_from(signed.iter().chain(&["2, 380,40.5,180,50"]))
             .expect("parsed")
             .command
@@ -1379,7 +1388,10 @@ mod tests {
             })
         );
         for wrong in ["0,1,1,1,1", "1,1,1,0,1", "1,1,1,1", "1,inf,1,1,1", "1,a,1,1,1"] {
-            assert!(Cli::try_parse_from(signed.iter().chain(&[wrong])).is_err(), "{wrong}");
+            assert!(
+                Cli::try_parse_from(signed.iter().chain(&[wrong])).is_err(),
+                "{wrong}"
+            );
         }
         assert!(
             Cli::try_parse_from([

@@ -332,19 +332,11 @@ pub(crate) fn prepare(
         };
         let widget = revision.reserve();
         let widget_reference = format!("{widget} 0 R");
-        match parse::entry(&page, "/Annots").map(str::trim) {
-            None => revision.set(
-                first_page,
-                &set_entry(&page, "/Annots", &format!("[{widget_reference}]")),
-                false,
-                &mut encryptor,
-            )?,
-            Some(annotations) if annotations.starts_with('[') => revision.set(
-                first_page,
-                &set_entry(&page, "/Annots", &append(annotations, &widget_reference)?),
-                false,
-                &mut encryptor,
-            )?,
+        let mut changed_page = match parse::entry(&page, "/Annots").map(str::trim) {
+            None => set_entry(&page, "/Annots", &format!("[{widget_reference}]")),
+            Some(annotations) if annotations.starts_with('[') => {
+                set_entry(&page, "/Annots", &append(annotations, &widget_reference)?)
+            }
             Some(annotations) => {
                 let number = reference(annotations).ok_or("the page's annotations cannot be read")?;
                 let array = file.body(number)?;
@@ -354,7 +346,29 @@ pub(crate) fn prepare(
                     false,
                     &mut encryptor,
                 )?;
+                page.clone()
             }
+        };
+        // A visible field of a tagged PDF is tagged (as PDF/UA requires, ISO 14289-1, 7.18):
+        // in a `Form` structure element, with a description for readers who do not see it.
+        let mut tagged = String::new();
+        if fields.area.is_some() && parse::entry(&catalog, "/StructTreeRoot").is_some() {
+            let key = tag(
+                &mut revision,
+                &catalog,
+                first_page,
+                widget,
+                &mut catalog_entries,
+                &mut encryptor,
+            )?;
+            // The order of the annotations is that of the structure (ISO 14289-1, 7.18.3).
+            if parse::entry(&page, "/Tabs").is_none() {
+                changed_page = set_entry(&changed_page, "/Tabs", "/S");
+            }
+            tagged = format!("/TU(Signature)/StructParent {key}");
+        }
+        if changed_page != page {
+            revision.set(first_page, &changed_page, false, &mut encryptor)?;
         }
         // A name no field at the top of the form has.
         let names: Vec<&str> = existing
@@ -376,7 +390,7 @@ pub(crate) fn prepare(
             widget,
             &format!(
                 "<</Type/Annot/Subtype/Widget/FT/Sig/T(Signature{name})/V {signature_reference}\
-                     /F 132/Rect[{left} {bottom} {right} {top}]/P {first_page} 0 R{}>>",
+                     /F 132/Rect[{left} {bottom} {right} {top}]/P {first_page} 0 R{tagged}{}>>",
                 appearance.map_or_else(String::new, |appearance| format!("/AP<</N {appearance} 0 R>>"))
             ),
             true,
@@ -481,6 +495,285 @@ pub(crate) fn prepare(
     let at = parse::rfind(&out[..contents.start], placeholder.as_bytes()).ok_or("byte range")?;
     out[at..at + range.len()].copy_from_slice(range.as_bytes());
     Ok(Prepared { pdf: out, contents })
+}
+
+/// How deeply the number tree of the structure's parents is walked to its last key.
+const MAX_TREE_DEPTH: usize = 32;
+
+/// Tags the widget `widget` on page `page` in the structure tree of the PDF of `catalog`: a new
+/// `Form` element at the end of the document, under its element at the top (the root itself if
+/// it has several), with the widget as its object, and an entry for it in the tree of the
+/// structure's parents. Returns its key there, the widget's `/StructParent`. Objects of the
+/// catalog go into `catalog_entries`; a structure tree whose elements, parent tree or keys cannot
+/// be read refuses the visible signature rather than make the PDF's tags wrong.
+fn tag(
+    revision: &mut Revision<'_, '_>,
+    catalog: &str,
+    page: u32,
+    widget: u32,
+    catalog_entries: &mut Vec<(&str, String)>,
+    encryptor: &mut Option<&mut Encryptor>,
+) -> Result<u32, String> {
+    let file = revision.file;
+    let unreadable =
+        || "the structure tree of the PDF cannot be read to tag the visible signature".to_owned();
+    let value = parse::entry(catalog, "/StructTreeRoot").ok_or_else(unreadable)?;
+    let root_number = reference(value.trim());
+    let mut root = file
+        .resolve(value)?
+        .filter(|root| root.starts_with("<<"))
+        .ok_or_else(unreadable)?;
+    // The element to add to: the one element at the top, else the root.
+    let top = match parse::entry(&root, "/K") {
+        Some(kids) => {
+            let resolved = file.resolve(kids)?.unwrap_or_default();
+            let kids = if resolved.starts_with('[') {
+                elements(&resolved).ok_or_else(unreadable)?
+            } else {
+                vec![kids.trim()]
+            };
+            match kids[..] {
+                [only] => reference(only).filter(|&number| {
+                    Some(number) != root_number
+                        && file
+                            .dictionary(number)
+                            .is_ok_and(|element| parse::entry(&element, "/S").is_some())
+                }),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    let parent = top.or(root_number).ok_or_else(|| {
+        "the structure tree of the PDF has no element to tag the visible signature in".to_owned()
+    })?;
+    let element = revision.reserve();
+    let element_reference = format!("{element} 0 R");
+
+    // The key of the widget in the tree of parents: after every key it has.
+    let next = parse::entry(&root, "/ParentTreeNextKey")
+        .map(|next| next.trim().parse::<u32>().map_err(|_| unreadable()))
+        .transpose()?;
+    let tree_value = parse::entry(&root, "/ParentTree");
+    let tree_number = tree_value.and_then(|value| reference(value.trim()));
+    let tree = match tree_value {
+        Some(value) => Some(
+            file.resolve(value)?
+                .filter(|tree| tree.starts_with("<<"))
+                .ok_or_else(unreadable)?,
+        ),
+        None => None,
+    };
+    let last = match &tree {
+        Some(tree) => last_key(file, tree, 0)?,
+        None => None,
+    };
+    let key = last
+        .map(|last| last.checked_add(1).ok_or_else(unreadable))
+        .transpose()?
+        .max(next)
+        .unwrap_or(0);
+    let pair = format!("{key} {element_reference}");
+    let tree = match tree {
+        None => format!("<</Nums[{pair}]>>"),
+        Some(tree) => match (parse::entry(&tree, "/Nums"), parse::entry(&tree, "/Kids")) {
+            (Some(nums), _) => match reference(nums.trim()) {
+                Some(number) => {
+                    let array = file.resolve(nums)?.ok_or_else(unreadable)?;
+                    revision.set(number, &append(array.trim(), &pair)?, false, encryptor)?;
+                    tree
+                }
+                None => set_entry(&tree, "/Nums", &append(nums.trim(), &pair)?),
+            },
+            (None, Some(kids)) => {
+                let leaf = revision.reserve();
+                revision.set(
+                    leaf,
+                    &format!("<</Limits[{key} {key}]/Nums[{pair}]>>"),
+                    true,
+                    encryptor,
+                )?;
+                let leaf = format!("{leaf} 0 R");
+                match reference(kids.trim()) {
+                    Some(number) => {
+                        let array = file.resolve(kids)?.ok_or_else(unreadable)?;
+                        revision.set(number, &append(array.trim(), &leaf)?, false, encryptor)?;
+                        tree
+                    }
+                    None => set_entry(&tree, "/Kids", &append(kids.trim(), &leaf)?),
+                }
+            }
+            (None, None) => set_entry(&tree, "/Nums", &format!("[{pair}]")),
+        },
+    };
+    match (tree_number, tree_value) {
+        (Some(number), _) => revision.set(number, &tree, false, encryptor)?,
+        (None, Some(_)) => root = set_entry(&root, "/ParentTree", &tree),
+        (None, None) => {
+            let number = revision.reserve();
+            revision.set(number, &tree, true, encryptor)?;
+            root = set_entry(&root, "/ParentTree", &format!("{number} 0 R"));
+        }
+    }
+    root = set_entry(
+        &root,
+        "/ParentTreeNextKey",
+        &key.checked_add(1).ok_or_else(unreadable)?.to_string(),
+    );
+
+    // The element, the last kid of its parent.
+    revision.set(
+        element,
+        &format!(
+            "<</Type/StructElem/S/Form/P {parent} 0 R/Pg {page} 0 R\
+             /K<</Type/OBJR/Obj {widget} 0 R/Pg {page} 0 R>>>>"
+        ),
+        true,
+        encryptor,
+    )?;
+    let add = |dictionary: &str, revision: &mut Revision<'_, '_>, encryptor: &mut Option<&mut Encryptor>| {
+        let kids = match parse::entry(dictionary, "/K").map(str::trim) {
+            None => element_reference.clone(),
+            Some(kids) if kids.starts_with('[') => append(kids, &element_reference)?,
+            Some(kids) => match reference(kids) {
+                // An array of its own is changed where it is.
+                Some(number) if file.resolve(kids)?.is_some_and(|kids| kids.starts_with('[')) => {
+                    let array = file.body(number)?;
+                    revision.set(
+                        number,
+                        &append(array.trim(), &element_reference)?,
+                        false,
+                        encryptor,
+                    )?;
+                    return Ok::<_, String>(dictionary.to_owned());
+                }
+                _ => format!("[{kids} {element_reference}]"),
+            },
+        };
+        Ok(set_entry(dictionary, "/K", &kids))
+    };
+    if Some(parent) == root_number && top.is_none() {
+        root = add(&root, revision, encryptor)?;
+    } else {
+        let dictionary = file.dictionary(parent)?;
+        let changed = add(&dictionary, revision, encryptor)?;
+        if changed != dictionary {
+            revision.set(parent, &changed, false, encryptor)?;
+        }
+    }
+    match root_number {
+        Some(number) => revision.set(number, &root, false, encryptor)?,
+        None => catalog_entries.push(("/StructTreeRoot", root)),
+    }
+    Ok(key)
+}
+
+/// The last key of the number tree `node` (`/Nums`, or `/Kids` whose last has it), if it has
+/// any, at `depth`.
+fn last_key(file: &File<'_>, node: &str, depth: usize) -> Result<Option<u32>, String> {
+    let unreadable = || "the parent tree of the PDF's structure cannot be read".to_owned();
+    if depth > MAX_TREE_DEPTH {
+        return Err(unreadable());
+    }
+    budget::check_time();
+    if let Some(nums) = parse::entry(node, "/Nums") {
+        let nums = file.resolve(nums)?.unwrap_or_else(|| "[]".to_owned());
+        let elements = elements(&nums).ok_or_else(unreadable)?;
+        if elements.len() % 2 != 0 {
+            return Err(unreadable());
+        }
+        // The keys in their order, as a number tree has them.
+        let mut last = None;
+        for pair in elements.chunks(2) {
+            let key = pair[0].parse::<u32>().map_err(|_| unreadable())?;
+            if last.is_some_and(|last| key <= last) {
+                return Err(unreadable());
+            }
+            last = Some(key);
+        }
+        return Ok(last);
+    }
+    let Some(kids) = parse::entry(node, "/Kids") else {
+        return Ok(None);
+    };
+    let kids = file.resolve(kids)?.unwrap_or_else(|| "[]".to_owned());
+    let kids = references(&kids).ok_or_else(unreadable)?;
+    let Some(&kid) = kids.last() else {
+        return Ok(None);
+    };
+    last_key(file, &file.dictionary(kid)?, depth + 1)
+}
+
+/// The values of an array (`[…]`), each as its text: numbers, names, strings, arrays,
+/// dictionaries and references (`N G R`); `None` if it is not an array.
+fn elements(array: &str) -> Option<Vec<&str>> {
+    let inner = array.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let bytes = inner.as_bytes();
+    let delimiter = |byte: u8| b" \t\r\n\x0c\0()<>[]{}/%".contains(&byte);
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+    let mut at = parse::skip_whitespace(bytes, 0);
+    while at < bytes.len() {
+        let end = match bytes[at] {
+            b'<' if bytes.get(at + 1) == Some(&b'<') => parse::dictionary_end(bytes, at)?,
+            b'<' => at + parse::find(&bytes[at..], b">")? + 1,
+            b'(' => parse::string_end(bytes, at)? + 1,
+            b'[' => {
+                // The end of a nested array, past the strings and dictionaries in it.
+                let mut depth = 0_usize;
+                let mut position = at;
+                loop {
+                    match *bytes.get(position)? {
+                        b'(' => position = parse::string_end(bytes, position)?,
+                        b'<' if bytes.get(position + 1) == Some(&b'<') => {
+                            position = parse::dictionary_end(bytes, position)? - 1;
+                        }
+                        b'<' => position += parse::find(&bytes[position..], b">")?,
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break position + 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    position += 1;
+                }
+            }
+            b'/' => {
+                at + 1
+                    + bytes[at + 1..]
+                        .iter()
+                        .position(|&byte| delimiter(byte))
+                        .unwrap_or(bytes.len() - at - 1)
+            }
+            byte if delimiter(byte) => return None,
+            _ => {
+                at + bytes[at..]
+                    .iter()
+                    .position(|&byte| delimiter(byte))
+                    .unwrap_or(bytes.len() - at)
+            }
+        };
+        tokens.push((at, end));
+        at = parse::skip_whitespace(bytes, end);
+    }
+    // `N G R` is one value.
+    let mut elements = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let text = |index: usize| tokens.get(index).map(|&(start, end)| &inner[start..end]);
+        let integer =
+            |index: usize| text(index).is_some_and(|text| text.bytes().all(|byte| byte.is_ascii_digit()));
+        if integer(index) && integer(index + 1) && text(index + 2) == Some("R") {
+            elements.push(&inner[tokens[index].0..tokens[index + 2].1]);
+            index += 3;
+        } else {
+            elements.push(text(index)?);
+            index += 1;
+        }
+    }
+    Some(elements)
 }
 
 /// The validation data of long-term signatures: certificates, OCSP responses and CRLs, each DER.
