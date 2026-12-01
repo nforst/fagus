@@ -522,9 +522,12 @@ pub fn sign(pdf: &[u8], signature: &Signature, time: Date) -> Result<Vec<u8>, Pd
 ///
 /// Signing [`sign`] does not do for a PDF Fagus renders with the signature: a visible signature
 /// is placed in an area of a page ([`Signature::visible_at`]), as a new field; one in an element
-/// ([`Signature::visible_on`]) is refused, as there is no HTML to find the element in; and a PDF
-/// certified to allow no changes is refused rather than signed over. The PDF's size counts
-/// against the memory budget of the running work, and its time limit is checked between steps.
+/// ([`Signature::visible_on`]) is refused, as there is no HTML to find the element in; a visible
+/// signature of a tagged PDF is tagged; a PDF certified or locked to allow no changes is refused
+/// rather than signed over; and an encrypted PDF whose permissions forbid adding form fields
+/// needs its owner password. The PDF and what its streams decode to count against the memory
+/// budget of the running work, and its time limit is checked as the PDF is read and between
+/// steps.
 pub fn sign_existing(
     pdf: &[u8],
     signature: &Signature,
@@ -598,6 +601,12 @@ fn sign_inner(
     let mut encryptor = match (file.encryption()?, encryption) {
         (None, _) => None,
         (Some(dictionary), Some(encryption)) => Some(Encryptor::unlocked(&dictionary, encryption)?),
+        // A finished PDF may open without a password, as viewers open it: with the empty user
+        // password.
+        (Some(dictionary), None) if existing => Some(
+            Encryptor::unlocked(&dictionary, &Encryption::new())
+                .map_err(|_| "the PDF is encrypted, and its password was not given")?,
+        ),
         (Some(_), None) => return Err("the PDF is encrypted, and its password was not given".to_owned()),
     };
     if let Some(encryptor) = &encryptor {

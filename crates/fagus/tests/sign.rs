@@ -858,6 +858,14 @@ fn respects_the_permissions_of_encrypted_pdfs() {
         );
         let error = sign_error(sign_with(&pdf, Encryption::new().user_password(user)));
         assert!(error.contains("it needs its owner password"), "{error}");
+        // Without a password, the PDF opens as a viewer opens it, if it can.
+        let error = sign_error(sign(&pdf, signature()));
+        let expected = if user.is_empty() {
+            "it needs its owner password"
+        } else {
+            "its password was not given"
+        };
+        assert!(error.contains(expected), "{error}");
         // A wrong owner password beside the user password opens it as the user.
         let error = sign_error(sign_with(
             &pdf,
@@ -883,6 +891,11 @@ fn respects_the_permissions_of_encrypted_pdfs() {
         ),
     );
     sign_with(&pdf, Encryption::new().user_password("öffnen")).expect("signed");
+    // One that opens without a password is signed without one.
+    let pdf = render(invoice().encrypt(Encryption::new().owner_password("ändern")));
+    let signed = sign(&pdf, signature()).expect("signed");
+    assert!(signed.starts_with(&pdf));
+    verified(&signed);
 }
 
 #[test]
