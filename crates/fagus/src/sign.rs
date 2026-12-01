@@ -25,8 +25,9 @@ use crate::{Date, Encryption, Error, Failure, Limits, Output, Timings};
 /// certified to allow no changes is refused, as is a certification ([`Signature::certify`]) of a
 /// PDF signed already. A visible signature shows in an area of a page
 /// ([`Signature::visible_at`]); [`Signature::visible_on`] is refused, as there is no HTML to find
-/// the element in. An encrypted PDF needs one of its passwords ([`Sign::encryption`]). A PDF/A
-/// stays the PDF/A it was.
+/// the element in. An encrypted PDF needs one of its passwords ([`Sign::encryption`]), the owner
+/// password if its permissions forbid adding form fields. A PDF/A stays the PDF/A it was, and a
+/// PDF/UA stays PDF/UA: a visible signature of a tagged PDF is tagged.
 #[derive(Clone)]
 pub struct Sign {
     pdf: Arc<Vec<u8>>,

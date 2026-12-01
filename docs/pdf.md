@@ -1250,32 +1250,53 @@ or one the caller holds (`withSigner()`), timestamps, validation data and certif
 differs:
 
 - **The PDF stays as it is.** Its pages, links, form fields, tags, attachments (the invoice XML
-  of Factur-X) and metadata are kept; a PDF/A stays the PDF/A of its level, with the signature
-  invisible or visible. A PDF/UA stays PDF/UA with an invisible signature only: a visible one
-  is a form field that is not tagged, which PDF/UA requires (ISO 14289-1, 7.18).
+  of Factur-X) and metadata are kept; a PDF/A stays the PDF/A of its level and a PDF/UA stays
+  PDF/UA, with the signature invisible or visible. In a tagged PDF a visible signature is tagged
+  as PDF/UA requires of form fields (ISO 14289-1, 7.18): a `Form` element at the end of the
+  document's structure holds it, and readers that do not see it get the description
+  "Signature".
 - **A visible signature shows in an area of a page.** `visibleAt($page, $x, $y, $width, $height)`
   places it in points from the top left corner of the page as it shows, whatever the page's
   rotation or `/UserUnit`. `visibleOn()` needs the HTML of a document to find the element in, so
-  a finished PDF refuses it. A signature without either is invisible.
+  a finished PDF refuses it. A signature without either is invisible. Either way it is a new
+  field, `Signature1` (or with the first number that no field of the form has): an empty
+  signature field the PDF has already is left as it is.
 - **A PDF signed already gets another signature** beside the ones it has, which stay valid, as for
   an invoice the issuer signed and an approver signs again. A PDF certified to allow no changes
-  (`Certification::NoChanges`) is refused, as is `certify()` for a PDF signed already: a
-  certification must be the first signature.
+  (`Certification::NoChanges`) is refused, as is one that a signature locks against changes
+  (PDF 2.0: `/P 1` in the lock of a signed field or in the `FieldMDP` reference of its
+  signature), and `certify()` for a PDF signed or certified already: a certification must be the
+  first signature. A certification or a lock that cannot be read refuses the PDF too, rather than
+  break it.
 - **An encrypted PDF needs one of its passwords**, the user or the owner password:
-  `->password($password)`. The signed PDF keeps its encryption and its permissions.
+  `->password($password)`, unless it opens without one (its user password is empty). The signed
+  PDF keeps its encryption and its permissions. A signature
+  adds a form field, which the permissions of the PDF may forbid (they must allow changing it
+  and adding annotations, bits 4 and 6 of `/P`): then only the owner password signs it. Only PDFs
+  encrypted with AES-256, as Fagus and current programs encrypt them, can be signed, not those
+  with AES-128 or RC4.
 
-The same size and time limits apply as to a merge: the PDF and what is read of it count against
-the memory budget. A PDF that cannot be signed throws a `RenderException` that says why:
+The same size and time limits apply as to a merge: the PDF, and what its streams decode to, count
+against the memory budget, and the time limit is checked as the PDF is read. Cross-reference
+tables and streams and object streams are read, compressed with Flate with or without a
+predictor; the page tree is walked, page by page. A PDF that cannot be signed throws a
+`RenderException` that says why:
 
 | Message | Why |
 |---|---|
-| ``the PDF's cross-reference sections could not be read`` | It is no PDF, it is damaged, or its cross-reference streams use a predictor, which Fagus cannot read yet |
-| `the PDF is encrypted, and its password was not given` | `password()` is missing or wrong |
+| ``the PDF's cross-reference sections could not be read`` | It is no PDF or it is damaged, or its cross-reference streams use another filter than Flate |
+| `the PDF is encrypted, and its password was not given` | `password()` is missing, and the PDF does not open without one |
+| `the PDF is encrypted, and not with AES-256 and the passwords given` | `password()` is wrong, or the PDF is encrypted with AES-128 or RC4, which Fagus cannot sign |
+| `the permissions of the encrypted PDF do not allow adding a signature field: it needs its owner password` | The user password opened it, and its permissions forbid changing it or adding annotations |
 | `the PDF is certified to allow no changes, so it cannot be signed again` | A certification of `NoChanges` |
+| `a signature of the PDF locks it against changes, so it cannot be signed again` | A signed field whose lock, or whose signature's `FieldMDP` reference, has `/P 1` |
+| `the certification of the PDF cannot be read` | Its permissions name a certification without a `DocMDP` reference or with a `/P` that is none |
 | `the PDF is certified already` | `certify()` for a PDF with a certification |
 | `a certification signature must be the first signature of the PDF` | `certify()` for a PDF signed already |
 | ``a signature can only show in an element of HTML Fagus renders: give an area of a page instead`` | `visibleOn()` |
 | `the area of the signature is not on a page of the PDF (page 3)` | `visibleAt()` names a page the PDF lacks |
+| `the page tree of the PDF is inconsistent: a node has 3 pages under it, but /Count 2` | Readers would not agree which page is which; a page or a node twice, or a tree nested more than 64 deep, is refused too |
+| `the structure tree of the PDF has no element to tag the visible signature in` | A tagged PDF whose structure tree a visible signature cannot be added to (its root is in the catalog and has several elements); sign it invisibly |
 
 Signing a finished PDF needs a binary of 1.4.0 or later; on the command line it is `fagus sign`
 ([cli.md](cli.md#sign-a-pdf-file)), in Rust `fagus::sign` ([rust.md](rust.md#sign-a-finished-pdf)),

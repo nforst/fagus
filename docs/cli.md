@@ -222,7 +222,7 @@ FAGUS_SIGN_PASSWORD="$(cat /run/secrets/signing-password)" \
 | `--sign-p12 <FILE>` | required | The PKCS#12 file to sign with, as for `render`; the password comes from `FAGUS_SIGN_PASSWORD` or `--sign-password-file` |
 | `--sign-password-file`, `--sign-name`, `--sign-reason`, `--sign-location`, `--sign-contact`, `--sign-certify` | none | As for `render` |
 | `--sign-area <PAGE,X,Y,W,H>` | none | Show the signature in an area of a page, in points from the top left corner of the page as it shows, whatever its rotation |
-| `--password <PASSWORD>` | `FAGUS_PDF_PASSWORD` | The user or the owner password of an encrypted file |
+| `--password <PASSWORD>` | `FAGUS_PDF_PASSWORD` | The user or the owner password of an encrypted file; only the owner password signs one whose permissions forbid adding form fields |
 | `--password-file <FILE>` | none | A file whose first line is the password of an encrypted file |
 | `--time <DATE>` | now | The time of signing, e.g. `2026-11-13T12:00:00Z` |
 | `--memory-budget <MIB>`, `--time-limit <SECONDS>` | as for `merge` | The [limits](#limits) of the signing; the file counts against the budget |

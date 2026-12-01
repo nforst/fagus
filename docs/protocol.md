@@ -431,9 +431,10 @@ left out:
 - `pdf`: the data block of the PDF.
 - `signature`: as for `R`, with every field but `element`, which needs the HTML of a document and
   is answered with `E`. Without `area` the signature is invisible.
-- `password`: the user or the owner password of an encrypted PDF; either opens it.
-- `memoryBudget`, `timeLimit`: as for `R`; the PDF and what is read of it count against the
-  budget, and the time runs while the caller answers `S`, `T` and `V`.
+- `password`: the user or the owner password of an encrypted PDF; either opens it, but only the
+  owner password signs one whose permissions forbid adding form fields.
+- `memoryBudget`, `timeLimit`: as for `R`; the PDF and what its streams decode to count against
+  the budget, and the time runs while the caller answers `S`, `T` and `V`.
 
 The header of `P` has `id`, `pages` (of the PDF), an empty `diagnostics`, `timings` with only
 `pdf`, `signed` (`true`), `encrypted` (whether the PDF is encrypted, as the PDF given was; a
@@ -441,7 +442,8 @@ password given for a PDF without encryption is not used), `forms` (whether its f
 fill in besides the signature fields, as `forms` of a render says of the form controls), `rss`
 and `maxRss`. `E` has `id`, `message` and `diagnostics`, which is empty but for `limit.memory` or
 `limit.time`. The messages say why: `the PDF is encrypted, and its password was not given`,
-`the PDF is certified to allow no changes, so it cannot be signed again`, `the area of the
+`the permissions of the encrypted PDF do not allow adding a signature field: it needs its owner
+password`, `the PDF is certified to allow no changes, so it cannot be signed again`, `the area of the
 signature is not on a page of the PDF (page 3)`, ``the PDF's cross-reference sections could not
 be read``.
 

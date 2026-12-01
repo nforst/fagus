@@ -279,7 +279,7 @@ return Fagus::signFromDisk("invoices/{$invoice->number}.pdf", $signature, 's3')
 | `Fagus::sign(Pdf\|PendingPdf\|string $pdf, Signature $signature)` | A PDF to sign: PDF bytes, a rendered `Pdf`, or a `PendingPdf`, which is rendered now. |
 | `Fagus::signFile(string $path, Signature $signature)` | The PDF file at `$path`, read now. |
 | `Fagus::signFromDisk(string $path, Signature $signature, ?string $disk = null)` | The PDF file at `$path` on a filesystem disk, read now. Throws a `FagusException` if the disk has no such file. |
-| `password(?string $password)` | The user or the owner password of an encrypted PDF. |
+| `password(?string $password)` | The user or the owner password of an encrypted PDF; only the owner password signs one whose permissions forbid adding form fields. |
 | `name(string $filename)` | The file name for `inline()`, `download()` and controllers. |
 | `inline(?string $filename = null): Response` | A response that shows the signed PDF in the browser. |
 | `download(?string $filename = null): Response` | A response that downloads the signed PDF. |

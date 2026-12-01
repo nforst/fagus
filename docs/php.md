@@ -580,7 +580,7 @@ $signed = Fagus::sign($storedPdf, Signature::fromPkcs12('signing.p12', $password
 |---|---|
 | `Sign::of(Pdf\|string $pdf, Signature $signature): Sign` | The PDF `$pdf` (the data of a PDF file or a rendered `Pdf`, never a path), to sign with `$signature`. |
 | `Sign::file(string $path, Signature $signature): Sign` | The PDF file at `$path`, read now. Throws a `FagusException` ("The PDF file `…` could not be read.") if it cannot be read. |
-| `password(?string $password): Sign` | The user or the owner password of an encrypted PDF; either opens it. |
+| `password(?string $password): Sign` | The user or the owner password of an encrypted PDF; either opens it, but only the owner password signs one whose permissions forbid adding form fields. |
 | `render(?Engine $engine = null): Pdf` | Signs the PDF with `$engine` or `Fagus::engine()`. |
 | `bytes(?Engine $engine = null): string` | Signs and returns the signed PDF file. |
 | `save(string $path, ?Engine $engine = null): Pdf` | Signs and writes the PDF to `$path`. |

@@ -406,9 +406,9 @@ let output = Sign::new(std::fs::read("encrypted.pdf")?, signature.visible_at(1, 
 | Method | Description |
 |---|---|
 | `Sign::new(impl Into<Arc<Vec<u8>>>, Signature)` | The PDF to sign, and the signature |
-| `encryption(Encryption)` | The user or the owner password of an encrypted PDF; either opens it |
+| `encryption(Encryption)` | The user or the owner password of an encrypted PDF; either opens it, but only the owner password signs one whose permissions forbid adding form fields |
 | `time(Date)` | The time of signing, unless the signature has its own; now if not set |
-| `limits(Limits)` | The memory budget and time limit (default `Limits::new()`); the PDF counts against the budget, and the time runs while a `Signer`, `Timestamper` or `Revocation` answers |
+| `limits(Limits)` | The memory budget and time limit (default `Limits::new()`); the PDF and what its streams decode to count against the budget, and the time runs while a `Signer`, `Timestamper` or `Revocation` answers |
 | `write()` | Signs, and returns an `Output` with `pdf`, `pages`, `encrypted` and `forms` (of the PDF given: whether it is encrypted, and whether its form has fields to fill in besides signature fields) and `timings.pdf` |
 
 The signature is any `Signature`, placed with `visible_at` or invisible; `visible_on` needs the

@@ -328,10 +328,25 @@ the PDF's cross-reference sections could not be read
 ```
 
 A `RenderException` from `Fagus::sign()`: the PDF is no PDF or damaged, or its cross-reference
-streams use a predictor (`/DecodeParms`), which Fagus cannot read yet; passing it through
-`qpdf --object-streams=disable in.pdf out.pdf` writes a cross-reference table instead, which
-Fagus reads. The other refusals say why: a missing password, a certification that allows no
-changes, a page the area of a visible signature names that the PDF lacks
+streams use another filter than Flate. `qpdf in.pdf out.pdf` writes it anew, which Fagus then
+reads, but only for a PDF that is not signed yet: writing a file anew breaks its signatures.
+
+```text
+the PDF is encrypted, and not with AES-256 and the passwords given
+```
+
+The password is wrong, or the PDF is encrypted with AES-128 or RC4, which Fagus cannot sign.
+`qpdf --password=… --encrypt --user-password=… --owner-password=… --bits=256 -- in.pdf out.pdf`
+encrypts it with AES-256 instead (for a PDF that is not signed yet).
+
+```text
+the permissions of the encrypted PDF do not allow adding a signature field: it needs its owner password
+```
+
+The user password opened the PDF, and its permissions forbid changing it or adding annotations,
+which a new signature field needs. Give the owner password. The other refusals say why: a
+missing password, a certification or a signature that allows no changes, a page tree whose counts
+are wrong, a page the area of a visible signature names that the PDF lacks
 ([pdf.md](pdf.md#sign-a-finished-pdf)).
 
 ### A PDF cannot be merged
