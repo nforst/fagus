@@ -745,6 +745,14 @@ fn refuses_boxes_and_units_that_are_no_finite_numbers() {
     ]);
     let error = sign_error(sign(&pdf, signature().visible_at(1, 10.0, 10.0, 50.0, 20.0)));
     assert!(error.contains("too far from the page"), "{error}");
+    // A box larger than numbers keep whole units in: the rectangle would be written wrongly.
+    let pdf = handmade(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 1e20] /Resources << >> >>",
+    ]);
+    let error = sign_error(sign(&pdf, signature().visible_at(1, 10.0, 10.0, 50.0, 20.0)));
+    assert!(error.contains("too large for a visible signature"), "{error}");
 }
 
 #[test]

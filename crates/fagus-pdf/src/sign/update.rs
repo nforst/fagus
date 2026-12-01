@@ -1058,6 +1058,12 @@ impl Page {
     }
 }
 
+/// The largest coordinate of a page's boxes and of a signature's rectangle: ±2^24, the range in
+/// which 32-bit floating point numbers (as viewers and Fagus take them) keep every whole unit.
+/// Pages are far smaller: ISO 32000-1 (Annex C) sizes them up to 14,400 units, larger ones in
+/// larger units (`/UserUnit`).
+const MAX_COORDINATE: f64 = 16_777_216.0;
+
 /// Where a page shows its user space.
 struct Geometry {
     /// The box the page shows (`/CropBox`, else `/MediaBox`), in its user space.
@@ -1080,9 +1086,19 @@ impl Geometry {
         if !(area.width > 0.0 && area.height > 0.0) {
             return Err("the area of the signature is empty".to_owned());
         }
-        let unit = |points: f32| points / self.user_unit;
+        if self
+            .shown
+            .iter()
+            .any(|number| f64::from(number.abs()) > MAX_COORDINATE)
+        {
+            return Err(
+                "the boxes of the page are too large for a visible signature (beyond ±16,777,216 units)"
+                    .to_owned(),
+            );
+        }
+        let unit = |points: f32| f64::from(points) / f64::from(self.user_unit);
         let (x, y, width, height) = (unit(area.x), unit(area.y), unit(area.width), unit(area.height));
-        let [left, bottom, right, top] = self.shown;
+        let [left, bottom, right, top] = self.shown.map(f64::from);
         // From the top left corner of the page as it shows, along its rotation.
         let rect = match self.quarter_turns {
             1 => [left + y, bottom + x, left + y + height, bottom + x + width],
@@ -1090,9 +1106,18 @@ impl Geometry {
             3 => [right - y - height, top - x - width, right - y, top - x],
             _ => [left + x, top - y - height, left + x + width, top - y],
         };
-        // Numbers too large for the page's units.
-        if rect.iter().any(|number| !number.is_finite()) {
+        // Numbers too large for the page's units, or for whole units to stay whole.
+        if rect
+            .iter()
+            .any(|number| !number.is_finite() || number.abs() > MAX_COORDINATE)
+        {
             return Err("the area of the signature is too far from the page".to_owned());
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "within ±2^24, as checked")]
+        let rect = rect.map(|number| number as f32);
+        // An area smaller than what the page's units tell apart.
+        if !(rect[2] > rect[0] && rect[3] > rect[1]) {
+            return Err("the area of the signature is too small for the page's units".to_owned());
         }
         Ok(rect)
     }
@@ -2091,6 +2116,22 @@ mod tests {
         assert_eq!(rectangle("[0 0 NaN 100]"), None);
         assert_eq!(rectangle("[0 0 1e39 100]"), None);
         assert_eq!(rectangle("[ 10 100 0 -5 ]"), Some([0.0, -5.0, 10.0, 100.0]));
+        // Boxes and rectangles beyond ±2^24 units, where numbers lose their whole units.
+        let huge = Geometry {
+            shown: [0.0, 0.0, 200.0, 1e20],
+            quarter_turns: 0,
+            user_unit: 1.0,
+        };
+        assert!(huge.rect(AREA).is_err());
+        assert!(page(0, 1.0).rect(Area { y: -2e7, ..AREA }).is_err());
+        assert!(page(0, 1e-6).rect(AREA).is_err());
+        // An area that the page's units cannot tell apart from none.
+        let far = Geometry {
+            shown: [16_000_000.0, 0.0, 16_000_200.0, 100.0],
+            quarter_turns: 0,
+            user_unit: 1.0,
+        };
+        assert!(far.rect(Area { width: 0.1, ..AREA }).is_err());
     }
 
     use super::*;

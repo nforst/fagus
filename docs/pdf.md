@@ -1295,6 +1295,7 @@ predictor; the page tree is walked, page by page. A PDF that cannot be signed th
 | `a certification signature must be the first signature of the PDF` | `certify()` for a PDF signed already |
 | ``a signature can only show in an element of HTML Fagus renders: give an area of a page instead`` | `visibleOn()` |
 | `the area of the signature is not on a page of the PDF (page 3)` | `visibleAt()` names a page the PDF lacks |
+| `the boxes of the page are too large for a visible signature (beyond ±16,777,216 units)` | A media or crop box beyond 2^24 units, where numbers no longer keep whole units; pages are up to 14,400 units (ISO 32000-1, Annex C), larger ones in larger units (`/UserUnit`) |
 | `the page tree of the PDF is inconsistent: a node has 3 pages under it, but /Count 2` | Readers would not agree which page is which; a page or a node twice, or a tree nested more than 64 deep, is refused too |
 | `the structure tree of the PDF has no element to tag the visible signature in` | A tagged PDF whose structure tree a visible signature cannot be added to (its root is in the catalog and has several elements); sign it invisibly |
 
