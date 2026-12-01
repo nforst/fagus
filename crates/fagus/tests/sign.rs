@@ -312,6 +312,46 @@ fn signs_pdfs_qpdf_wrote_with_object_streams() {
 }
 
 #[test]
+fn reads_each_object_once_however_often_it_is_used() {
+    use std::fmt::Write as _;
+    // 3,000 pages that share a media box with 2 MB after it, and 3,000 fields that inherit a
+    // signature of 2 MB: each read on its own, that was gigabytes to scan and copy.
+    let count = 3_000;
+    let padding = "0".repeat(2 << 20);
+    let mut kids = String::new();
+    let mut fields = String::new();
+    for index in 0..count {
+        write!(kids, "{} 0 R ", 6 + index).expect("written");
+        write!(fields, "{} 0 R ", 6 + count + index).expect("written");
+    }
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>"),
+        format!("[0 0 200 200]\n%{padding}"),
+        format!(
+            "<< /T (Freigabe) /FT /Sig /Kids [{fields}] /V << /Type /Sig /Filter /Adobe.PPKLite \
+             /SubFilter /ETSI.CAdES.detached /ByteRange [0 0 0 0] /Contents <{padding}> >> >>"
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+    ];
+    for _ in 0..count {
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox 3 0 R /Resources << >> >>".to_owned());
+    }
+    for index in 0..count {
+        objects.push(format!("<< /T (f{index}) /Parent 4 0 R >>"));
+    }
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let pdf = handmade(&objects);
+    let output = Sign::new(pdf.clone(), signature())
+        .time(CREATED)
+        .limits(Limits::new().time(Some(Duration::from_secs(20))))
+        .write()
+        .expect("signed within the time limit");
+    assert_eq!(output.pages, count);
+    assert!(output.pdf.starts_with(&pdf));
+}
+
+#[test]
 fn reads_each_object_stream_once() {
     use std::fmt::Write as _;
     // 20,000 fields in one object stream: each read on its own, the stream was decoded for each.

@@ -264,7 +264,7 @@ pub(crate) fn prepare(
 ) -> Result<Prepared, String> {
     let pdf = file.pdf;
     let root = file.root()?;
-    let catalog = file.dictionary(root)?;
+    let catalog = file.dictionary(root)?.to_string();
     let mut revision = Revision {
         file,
         objects: BTreeMap::new(),
@@ -522,7 +522,8 @@ fn tag(
     let mut root = file
         .resolve(value)?
         .filter(|root| root.starts_with("<<"))
-        .ok_or_else(unreadable)?;
+        .ok_or_else(unreadable)?
+        .to_string();
     // The element to add to: the one element at the top, else the root.
     let top = match parse::entry(&root, "/K") {
         Some(kids) => {
@@ -581,7 +582,7 @@ fn tag(
                 Some(number) => {
                     let array = file.resolve(nums)?.ok_or_else(unreadable)?;
                     revision.set(number, &append(array.trim(), &pair)?, false, encryptor)?;
-                    tree
+                    tree.to_string()
                 }
                 None => set_entry(&tree, "/Nums", &append(nums.trim(), &pair)?),
             },
@@ -598,7 +599,7 @@ fn tag(
                     Some(number) => {
                         let array = file.resolve(kids)?.ok_or_else(unreadable)?;
                         revision.set(number, &append(array.trim(), &leaf)?, false, encryptor)?;
-                        tree
+                        tree.to_string()
                     }
                     None => set_entry(&tree, "/Kids", &append(kids.trim(), &leaf)?),
                 }
@@ -655,7 +656,7 @@ fn tag(
     if Some(parent) == root_number && top.is_none() {
         root = add(&root, revision, encryptor)?;
     } else {
-        let dictionary = file.dictionary(parent)?;
+        let dictionary = file.dictionary(parent)?.to_string();
         let changed = add(&dictionary, revision, encryptor)?;
         if changed != dictionary {
             revision.set(parent, &changed, false, encryptor)?;
@@ -677,7 +678,7 @@ fn last_key(file: &File<'_>, node: &str, depth: usize) -> Result<Option<u32>, St
     }
     budget::check_time();
     if let Some(nums) = parse::entry(node, "/Nums") {
-        let nums = file.resolve(nums)?.unwrap_or_else(|| "[]".to_owned());
+        let nums = file.resolve(nums)?.unwrap_or_else(|| Rc::from("[]"));
         let elements = elements(&nums).ok_or_else(unreadable)?;
         if elements.len() % 2 != 0 {
             return Err(unreadable());
@@ -696,7 +697,7 @@ fn last_key(file: &File<'_>, node: &str, depth: usize) -> Result<Option<u32>, St
     let Some(kids) = parse::entry(node, "/Kids") else {
         return Ok(None);
     };
-    let kids = file.resolve(kids)?.unwrap_or_else(|| "[]".to_owned());
+    let kids = file.resolve(kids)?.unwrap_or_else(|| Rc::from("[]"));
     let kids = references(&kids).ok_or_else(unreadable)?;
     let Some(&kid) = kids.last() else {
         return Ok(None);
@@ -793,7 +794,7 @@ pub(crate) fn add_validation(
 ) -> Result<Vec<u8>, String> {
     let file = open(pdf, encryptor.as_deref())?;
     let root = file.root()?;
-    let catalog = file.dictionary(root)?;
+    let catalog = file.dictionary(root)?.to_string();
     let mut revision = Revision {
         file: &file,
         objects: BTreeMap::new(),
@@ -804,7 +805,7 @@ pub(crate) fn add_validation(
         Some(store) if store.starts_with("<<") => (None, store.to_owned()),
         Some(store) => {
             let number = reference(store).ok_or("the PDF's document security store cannot be read")?;
-            (Some(number), file.dictionary(number)?)
+            (Some(number), file.dictionary(number)?.to_string())
         }
     };
     for (key, items) in [
@@ -888,6 +889,8 @@ fn locked(file: &File<'_>, catalog: &str, fields: &[FormField]) -> Result<Option
         }
     }
     let locks = "a signature of the PDF locks it against changes, so it cannot be signed again";
+    // Each signature once, however many fields share it (as kids inherit it).
+    let mut seen = std::collections::HashSet::new();
     for field in fields.iter().filter(|field| field.signature && field.signed) {
         budget::check_time();
         match field
@@ -903,15 +906,16 @@ fn locked(file: &File<'_>, catalog: &str, fields: &[FormField]) -> Result<Option
             Some(lock) if permission(&lock)? == Some(1) => return Ok(Some(locks.to_owned())),
             _ => {}
         }
-        let Some(signature) = field
-            .value
-            .as_deref()
-            .map(|value| file.resolve(value))
-            .transpose()?
-            .flatten()
-        else {
+        let signature = match &field.value {
+            Some(value) if reference(value.trim()).is_some() => file.resolve(value)?,
+            value => value.clone(),
+        };
+        let Some(signature) = signature else {
             continue;
         };
+        if !seen.insert(Rc::as_ptr(&signature).cast::<u8>()) {
+            continue;
+        }
         if !signature.starts_with("<<") {
             return Err("a signature of the PDF cannot be read".to_owned());
         }
@@ -943,8 +947,8 @@ fn permissions(file: &File<'_>, signature: &str, method: &str) -> Result<Option<
             continue;
         }
         let parameters = match parse::entry(&reference, "/TransformParams") {
-            Some(parameters) => file.resolve(parameters)?.unwrap_or_default(),
-            None => String::new(),
+            Some(parameters) => file.resolve(parameters)?.unwrap_or_else(|| Rc::from("")),
+            None => Rc::from(""),
         };
         if !(parameters.is_empty() || parameters.starts_with("<<")) {
             return Err(unreadable());
@@ -1188,16 +1192,19 @@ pub(crate) struct FormField {
     /// Whether it is at the top of the form, where its partial name is its whole name.
     pub(crate) top: bool,
     /// Its type (`/FT`), such as `/Sig` or `/Tx`, if it has one.
-    pub(crate) kind: Option<String>,
+    pub(crate) kind: Option<Rc<str>>,
     /// Whether it is a signature field (`/FT/Sig`).
     pub(crate) signature: bool,
     /// Whether it has a value: for a signature field, whether it is signed.
     pub(crate) signed: bool,
     /// Its value (`/V`), if it has one: for a signature field, its signature.
-    pub(crate) value: Option<String>,
+    pub(crate) value: Option<Rc<str>>,
     /// The lock of a signature field (`/Lock`), if it has one.
     pub(crate) lock: Option<String>,
 }
+
+/// Text of the file shared where it is used more than once.
+type Text = Rc<str>;
 
 /// How deeply the fields of a form may nest, more than forms do.
 const MAX_FIELD_DEPTH: usize = 32;
@@ -1267,6 +1274,8 @@ pub(crate) struct File<'a> {
     offsets: Vec<usize>,
     /// The object streams decoded so far, each once (`None` if it cannot be read).
     streams: RefCell<HashMap<u32, Option<Rc<ObjectStream>>>>,
+    /// The objects read so far, each once (`None` if it cannot be read).
+    bodies: RefCell<HashMap<u32, Option<Rc<str>>>>,
     decoding: RefCell<Decoding>,
     /// The newest trailer, or the dictionary of the newest cross-reference stream.
     pub(crate) trailer: String,
@@ -1349,6 +1358,7 @@ impl<'a> File<'a> {
             objects,
             offsets,
             streams: RefCell::new(HashMap::new()),
+            bodies: RefCell::new(HashMap::new()),
             decoding: RefCell::new(decoding),
             trailer,
             start,
@@ -1378,7 +1388,7 @@ impl<'a> File<'a> {
     }
 
     /// The catalog.
-    pub(crate) fn catalog(&self) -> Result<String, String> {
+    pub(crate) fn catalog(&self) -> Result<Rc<str>, String> {
         self.dictionary(self.root()?)
     }
 
@@ -1433,7 +1443,8 @@ impl<'a> File<'a> {
             Some(dictionary) if dictionary.starts_with("<<") => Ok(Some(dictionary.to_owned())),
             Some(dictionary) => {
                 let number = reference(dictionary).ok_or("the PDF's encryption cannot be read")?;
-                self.dictionary(number).map(Some)
+                self.dictionary(number)
+                    .map(|dictionary| Some(dictionary.to_string()))
             }
         }
     }
@@ -1453,7 +1464,7 @@ impl<'a> File<'a> {
         let mut fields = Vec::new();
         let mut seen = std::collections::HashSet::new();
         // Fields to read, the next last: number, depth, and the type and value inherited.
-        let mut pending: Vec<(u32, usize, Option<String>, Option<String>)> = references(array)
+        let mut pending: Vec<(u32, usize, Option<Text>, Option<Text>)> = references(array)
             .ok_or_else(unreadable)?
             .into_iter()
             .rev()
@@ -1480,10 +1491,14 @@ impl<'a> File<'a> {
             if depth > 0 && name.is_none() && entry("/Subtype").as_deref() == Some("/Widget") {
                 continue;
             }
-            let kind = entry("/FT").or(kind);
-            let value = entry("/V").or(value).filter(|value| value != "null");
+            // Inherited values are shared, however many kids there are.
+            let kind = entry("/FT").map(Rc::from).or(kind);
+            let value = entry("/V")
+                .map(Rc::from)
+                .or(value)
+                .filter(|value| &**value != "null");
             if let Some(kids) = entry("/Kids") {
-                let kids = self.resolve(&kids)?.unwrap_or_else(|| "[]".to_owned());
+                let kids = self.resolve(&kids)?.unwrap_or_else(|| Rc::from("[]"));
                 let kids = references(&kids).ok_or_else(unreadable)?;
                 pending.extend(
                     kids.into_iter()
@@ -1513,7 +1528,7 @@ impl<'a> File<'a> {
             Some(form) if form.starts_with("<<") => (None, form.to_owned()),
             Some(form) => {
                 let number = reference(form).ok_or("the PDF's form cannot be read")?;
-                (Some(number), self.dictionary(number)?)
+                (Some(number), self.dictionary(number)?.to_string())
             }
         };
         let (fields_number, fields) = match parse::entry(&dictionary, "/Fields").map(str::trim) {
@@ -1534,7 +1549,7 @@ impl<'a> File<'a> {
 
     /// The certification of the PDF: the signature its permissions name (`/Perms/DocMDP`), if
     /// it has one.
-    pub(crate) fn certification(&self, catalog: &str) -> Result<Option<String>, String> {
+    pub(crate) fn certification(&self, catalog: &str) -> Result<Option<Rc<str>>, String> {
         let unreadable = || "the certification of the PDF cannot be read".to_owned();
         let Some(perms) = parse::entry(catalog, "/Perms") else {
             return Ok(None);
@@ -1557,13 +1572,13 @@ impl<'a> File<'a> {
 
     /// `value`, or the object it refers to: `None` for `null` and for a reference to an object
     /// the file does not have (which is null, ISO 32000-1, §7.3.10).
-    fn resolve(&self, value: &str) -> Result<Option<String>, String> {
+    fn resolve(&self, value: &str) -> Result<Option<Rc<str>>, String> {
         let value = value.trim();
         match reference(value) {
             Some(number) if !self.has(number) => Ok(None),
             Some(number) => self.body(number).map(Some),
             None if value == "null" => Ok(None),
-            None => Ok(Some(value.to_owned())),
+            None => Ok(Some(Rc::from(value))),
         }
     }
 
@@ -1594,28 +1609,40 @@ impl<'a> File<'a> {
     }
 
     /// The text of object `number`: what lies between `obj` and `endobj`.
-    fn body(&self, number: u32) -> Result<String, String> {
+    /// Each object is read once: later reads share its text (or that it cannot be read), which
+    /// is charged to the memory budget while the file is read.
+    fn body(&self, number: u32) -> Result<Rc<str>, String> {
         budget::check_time();
         let missing = || format!("object {number} of the PDF cannot be read");
-        let bytes = match *self.objects.get(&number).ok_or_else(missing)? {
+        if let Some(body) = self.bodies.borrow().get(&number) {
+            return body.clone().ok_or_else(missing);
+        }
+        let body = self.read_body(number);
+        if let Some(body) = &body {
+            self.decoding.borrow_mut().held.add(body.len() as u64);
+        }
+        self.bodies.borrow_mut().insert(number, body.clone());
+        body.ok_or_else(missing)
+    }
+
+    /// The text of object `number` as the file has it, if it can be read.
+    fn read_body(&self, number: u32) -> Option<Rc<str>> {
+        let bytes = match *self.objects.get(&number)? {
             Location::Offset(offset) => {
-                let object = self.object_at(number, offset).ok_or_else(missing)?;
+                let object = self.object_at(number, offset)?;
                 if object.data.is_some() {
-                    return Err(missing());
+                    return None;
                 }
                 parse::trim(&self.pdf[object.body]).to_vec()
             }
-            Location::Free => return Err(missing()),
-            Location::Compressed(stream, index) => {
-                let stream = self.object_stream(stream).ok_or_else(missing)?;
-                compressed(&stream, number, index).ok_or_else(missing)?
-            }
+            Location::Free => return None,
+            Location::Compressed(stream, index) => compressed(&*self.object_stream(stream)?, number, index)?,
         };
-        String::from_utf8(bytes).map_err(|_| missing())
+        String::from_utf8(bytes).ok().map(Rc::from)
     }
 
     /// The text of object `number`, which must be a dictionary.
-    pub(crate) fn dictionary(&self, number: u32) -> Result<String, String> {
+    pub(crate) fn dictionary(&self, number: u32) -> Result<Rc<str>, String> {
         let body = self.body(number)?;
         if body.starts_with("<<") {
             Ok(body)
@@ -1653,7 +1680,7 @@ impl<'a> File<'a> {
             return Err("the page tree of the PDF cannot be read: it has a page or a node twice".to_owned());
         }
         let dictionary = self.dictionary(node)?;
-        let value = |key: &str| -> Result<Option<String>, String> {
+        let value = |key: &str| -> Result<Option<Rc<str>>, String> {
             parse::entry(&dictionary, key).map_or(Ok(None), |value| self.resolve(value))
         };
         let inherited = Inherited {
@@ -1668,7 +1695,7 @@ impl<'a> File<'a> {
                 walk.found = Some(Page {
                     number: node,
                     user_unit: parse::entry(&dictionary, "/UserUnit").map(|unit| unit.trim().to_owned()),
-                    dictionary,
+                    dictionary: dictionary.to_string(),
                     inherited,
                 });
             }
@@ -1715,9 +1742,9 @@ struct Walk {
 /// What a page inherits from the nodes above it (ISO 32000-1, §7.7.3.4).
 #[derive(Clone, Default)]
 struct Inherited {
-    media: Option<String>,
-    crop: Option<String>,
-    rotate: Option<String>,
+    media: Option<Rc<str>>,
+    crop: Option<Rc<str>>,
+    rotate: Option<Rc<str>>,
 }
 
 /// Reads a cross-reference table from `position` (after `xref`) and returns its trailer.
@@ -2136,6 +2163,7 @@ mod tests {
             objects,
             offsets: vec![stream],
             streams: RefCell::new(HashMap::new()),
+            bodies: RefCell::new(HashMap::new()),
             decoding: RefCell::new(Decoding {
                 held: budget::Held::none(budget::Kind::Resources),
                 left: MAX_DECODED,
@@ -2187,6 +2215,7 @@ mod tests {
             objects,
             offsets: vec![stream],
             streams: RefCell::new(HashMap::new()),
+            bodies: RefCell::new(HashMap::new()),
             decoding: RefCell::new(Decoding {
                 held: budget::Held::none(budget::Kind::Resources),
                 left: MAX_DECODED,
@@ -2303,7 +2332,10 @@ mod tests {
         pdf.extend_from_slice(&data);
         pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
         let file = File::read(&pdf).expect("readable");
-        assert_eq!(file.catalog().expect("catalog"), "<</Type/Catalog/Pages 2 0 R>>");
+        assert_eq!(
+            &*file.catalog().expect("catalog"),
+            "<</Type/Catalog/Pages 2 0 R>>"
+        );
         assert_eq!(page_count(&file), Ok(1));
     }
 

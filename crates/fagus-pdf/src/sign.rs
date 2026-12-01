@@ -1531,7 +1531,7 @@ mod tests {
             .trim()
             .to_owned();
         let form = match update::reference(&form) {
-            Some(number) => file.dictionary(number).expect("form"),
+            Some(number) => file.dictionary(number).expect("form").to_string(),
             None => form,
         };
         let fields = file
@@ -1557,7 +1557,7 @@ mod tests {
             .trim()
             .to_owned();
         let form = match update::reference(&form) {
-            Some(number) => file.dictionary(number).expect("form"),
+            Some(number) => file.dictionary(number).expect("form").to_string(),
             None => form,
         };
         let names: Vec<String> = file
