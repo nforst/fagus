@@ -224,6 +224,9 @@ pub(crate) struct Encryptor {
     random: Random,
     /// The encryption dictionary, `<<` to `>>`.
     dictionary: String,
+    /// Whether the owner password unlocked the file key (or made it): the permissions of the
+    /// PDF do not bind its owner.
+    owner: bool,
     /// Why encrypting failed, if it did.
     error: Option<PdfError>,
 }
@@ -292,23 +295,24 @@ impl Encryptor {
             key,
             random,
             dictionary,
+            owner: true,
             error: None,
         })
     }
 
     /// An encryptor for more objects of a PDF already encrypted: an incremental update. The
-    /// file key comes from the PDF's encryption dictionary and a password of `encryption`.
+    /// file key comes from the PDF's encryption dictionary and a password of `encryption`, the
+    /// owner password first, or else the empty user password a PDF that opens without one has.
     pub(crate) fn unlocked(dictionary: &str, encryption: &Encryption) -> Result<Self, String> {
         let passwords = [
-            encryption.user_password.as_deref(),
             encryption.owner_password.as_deref(),
+            encryption.user_password.as_deref(),
             Some(""),
         ];
-        let key = passwords
+        let (key, owner) = passwords
             .into_iter()
             .flatten()
             .find_map(|password| unlock(dictionary, password))
-            .map(|(key, _)| key)
             .ok_or_else(|| "the PDF is encrypted, and not with AES-256 and the passwords given".to_owned())?;
         // Other initialization vectors than those of the PDF's own objects.
         let random = match encryption.seed {
@@ -326,8 +330,15 @@ impl Encryptor {
             key,
             random,
             dictionary: dictionary.to_owned(),
+            owner,
             error: None,
         })
+    }
+
+    /// Whether the owner password unlocked the file key: otherwise the PDF's permissions (`/P`)
+    /// bind what is done with it.
+    pub(crate) fn owner(&self) -> bool {
+        self.owner
     }
 
     /// The file key.

@@ -593,6 +593,22 @@ fn sign_inner(
     };
     if let Some(encryptor) = &encryptor {
         file.unlock(*encryptor.key());
+        // A signature adds a form field, which an encrypted PDF opened with its user password
+        // allows only with the permissions to change it and to add annotations and fill in
+        // forms (bits 4 and 6 of `/P`, ISO 32000-1, table 22).
+        if existing && !encryptor.owner() {
+            let p = crate::parse::entry(encryptor.dictionary(), "/P")
+                .and_then(|p| p.trim().parse::<i64>().ok())
+                .ok_or("the permissions of the encrypted PDF cannot be read")?;
+            let needed = (1 << 3) | (1 << 5);
+            if p & needed != needed {
+                return Err(
+                    "the permissions of the encrypted PDF do not allow adding a signature field: \
+                     it needs its owner password"
+                        .to_owned(),
+                );
+            }
+        }
     }
     let pages = if existing { update::page_count(&file)? } else { 0 };
     if signature.archive && (signature.timestamper.is_none() || signature.revocation.is_none()) {

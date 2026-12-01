@@ -760,6 +760,56 @@ fn signs_encrypted_pdfs_with_one_of_their_passwords() {
 }
 
 #[test]
+fn respects_the_permissions_of_encrypted_pdfs() {
+    use fagus::Permission;
+    let sign_with = |pdf: &[u8], encryption: Encryption| {
+        Sign::new(pdf.to_vec(), signature())
+            .encryption(encryption)
+            .time(CREATED)
+            .write()
+            .map(|output| output.pdf)
+    };
+    // Printing only: a new field needs the owner password, also of a PDF that opens without a
+    // password.
+    for user in ["öffnen", ""] {
+        let pdf = render(
+            invoice().encrypt(
+                Encryption::new()
+                    .user_password(user)
+                    .owner_password("ändern")
+                    .permissions([Permission::Print]),
+            ),
+        );
+        let error = sign_error(sign_with(&pdf, Encryption::new().user_password(user)));
+        assert!(error.contains("it needs its owner password"), "{error}");
+        // A wrong owner password beside the user password opens it as the user.
+        let error = sign_error(sign_with(
+            &pdf,
+            Encryption::new().user_password(user).owner_password("falsch"),
+        ));
+        assert!(error.contains("it needs its owner password"), "{error}");
+        let signed = sign_with(&pdf, Encryption::new().owner_password("ändern")).expect("signed");
+        assert!(signed.starts_with(&pdf));
+        // Both given, the owner's counts.
+        sign_with(
+            &pdf,
+            Encryption::new().user_password(user).owner_password("ändern"),
+        )
+        .expect("signed");
+    }
+    // Changing the document and annotating it: the user may sign.
+    let pdf = render(
+        invoice().encrypt(
+            Encryption::new()
+                .user_password("öffnen")
+                .owner_password("ändern")
+                .permissions([Permission::Modify, Permission::Annotate]),
+        ),
+    );
+    sign_with(&pdf, Encryption::new().user_password("öffnen")).expect("signed");
+}
+
+#[test]
 fn ends_a_signing_whose_budget_or_time_runs_out() {
     let pdf = render(invoice());
     let result = Sign::new(pdf.clone(), signature())
