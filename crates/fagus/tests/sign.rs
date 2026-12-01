@@ -352,6 +352,34 @@ fn reads_each_object_once_however_often_it_is_used() {
 }
 
 #[test]
+fn names_the_field_after_those_the_form_has_quickly() {
+    use std::fmt::Write as _;
+    // 80,000 fields named `Signature1` on: the new one is the next, found without comparing
+    // each name with each.
+    let count = 80_000;
+    let mut fields = String::new();
+    let mut objects = vec![
+        String::new(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+    ];
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>".to_owned());
+    for index in 0..count {
+        write!(fields, "{} 0 R ", 4 + index).expect("written");
+        objects.push(format!("<< /FT /Tx /T (Signature{}) >>", index + 1));
+    }
+    objects[0] = format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{fields}] >> >>");
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let pdf = handmade(&objects);
+    let output = Sign::new(pdf.clone(), signature())
+        .time(CREATED)
+        .limits(Limits::new().time(Some(Duration::from_secs(10))))
+        .write()
+        .expect("signed within the time limit");
+    let update = String::from_utf8_lossy(&output.pdf[pdf.len()..]).into_owned();
+    assert!(update.contains("/T(Signature80001)"), "{}", &update[..200]);
+}
+
+#[test]
 fn reads_each_object_stream_once() {
     use std::fmt::Write as _;
     // 20,000 fields in one object stream: each read on its own, the stream was decoded for each.

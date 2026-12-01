@@ -371,7 +371,7 @@ pub(crate) fn prepare(
             revision.set(first_page, &changed_page, false, &mut encryptor)?;
         }
         // A name no field at the top of the form has.
-        let names: Vec<&str> = existing
+        let names: std::collections::HashSet<&str> = existing
             .iter()
             .filter(|field| field.top)
             .map(|field| field.name.as_str())
