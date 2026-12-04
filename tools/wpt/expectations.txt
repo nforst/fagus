@@ -860,7 +860,6 @@ FAIL css/css-break/text-indent-and-wide-float.html
 FAIL css/css-break/transform-009.html
 FAIL css/css-break/transform-017.html
 FAIL css/css-break/transform-024-print.html
-FAIL css/css-break/underflow-from-next-page-print.html
 FAIL css/css-break/widows-orphans-002.html
 FAIL css/css-break/widows-orphans-020.html
 FAIL css/css-cascade/all-prop-initial-visited.html  # :visited never matches in Fagus (docs/css.md)
