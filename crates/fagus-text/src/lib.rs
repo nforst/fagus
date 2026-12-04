@@ -2762,7 +2762,8 @@ impl Face {
 /// Whether face `index` of font data is sound enough to use, as Chrome's font sanitizer
 /// requires: its size of the em square is within the 16 to 16,384 units that OpenType allows
 /// (glyphs are scaled by it, so 0 made every size infinite), its color tables are sound
-/// (see [`palette::color_tables_sound`]) and its `post` table is (see [`post_sound`]).
+/// (see [`palette::color_tables_sound`]) and its `post` and `name` tables are (see
+/// [`post_sound`] and [`name_sound`]).
 fn face_sound(data: &[u8], index: u32) -> bool {
     use skrifa::raw::TableProvider;
     skrifa::FontRef::from_index(data, index).is_ok_and(|font| {
@@ -2772,7 +2773,54 @@ fn face_sound(data: &[u8], index: u32) -> bool {
             && font
                 .table_data(Tag::new(b"post"))
                 .is_none_or(|post| post_sound(post.as_bytes()))
+            && font
+                .table_data(Tag::new(b"name"))
+                .is_none_or(|name| name_sound(name.as_bytes()))
     })
+}
+
+/// Whether a `name` table can be subset: the subsetter that krilla embeds fonts with keeps the
+/// Unicode records of the names a PDF reader may show (IDs 0 to 14 but 10) of a table of version
+/// 0, and adds their offsets and lengths, and the size of their records, in 16 bits. A record that
+/// reaches past the storage of the table fails the subsetting, which ends the render where the
+/// font is used, and one that reaches past 64 KiB, or more of those names than 16 bits hold,
+/// overflow (which wraps in a release build and panics in one with overflow checks). The bytes
+/// are looked at rather than parsed, as the subsetter does.
+fn name_sound(name: &[u8]) -> bool {
+    let word = |at: usize| {
+        name.get(at..at + 2)
+            .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+    };
+    // A table of another version is embedded as it is.
+    if word(0) != Some(0) {
+        return true;
+    }
+    let (Some(count), Some(storage)) = (word(2), word(4)) else {
+        return false;
+    };
+    let Some(stored) = name.len().checked_sub(usize::from(storage)) else {
+        return false;
+    };
+    let (mut kept, mut length) = (0_usize, 0_usize);
+    for record in 0..usize::from(count) {
+        let field = |index: usize| word(6 + record * 12 + index * 2);
+        let (Some(platform), Some(encoding), Some(id), Some(size), Some(offset)) =
+            (field(0), field(1), field(3), field(4), field(5))
+        else {
+            return false;
+        };
+        let unicode = platform == 0 || platform == 3 && matches!(encoding, 0 | 1 | 10);
+        if !unicode || !matches!(id, 0..=9 | 11..=14) {
+            continue;
+        }
+        if usize::from(offset) + usize::from(size) > stored {
+            return false;
+        }
+        kept += 1;
+        length += usize::from(size);
+    }
+    let most = usize::from(u16::MAX);
+    6 + kept * 12 <= most && length <= most
 }
 
 /// Whether a `post` table holds the number of glyphs where its version says it does: one of
@@ -3389,6 +3437,70 @@ mod tests {
         assert!(post_sound(&post(0x0003_0000, 32)));
         assert!(post_sound(&post(0x0001_0000, 32)));
         assert!(post_sound(&post(0x0002_0000, 31)));
+    }
+
+    #[test]
+    fn finds_a_name_table_whose_names_the_subsetter_cannot_keep_unsound() {
+        use super::name_sound;
+        // A table of version 0 with `records` (platform, encoding, name ID, length, offset) and
+        // `stored` bytes of storage.
+        let name = |records: &[(u16, u16, u16, u16, u16)], stored: usize| {
+            let count = u16::try_from(records.len()).expect("count");
+            let mut table = [0, count, 6 + count * 12]
+                .iter()
+                .flat_map(|word: &u16| word.to_be_bytes())
+                .collect::<Vec<u8>>();
+            for &(platform, encoding, id, length, offset) in records {
+                for word in [platform, encoding, 0x409, id, length, offset] {
+                    table.extend(word.to_be_bytes());
+                }
+            }
+            table.resize(table.len() + stored, b'a');
+            table
+        };
+        assert!(name_sound(&name(&[(3, 1, 1, 10, 0), (3, 1, 2, 10, 10)], 20)));
+        // Past the storage, and past 64 KiB (an offset and length that overflow 16 bits).
+        assert!(!name_sound(&name(&[(3, 1, 1, 10, 11)], 20)));
+        assert!(!name_sound(&name(&[(0, 3, 1, 65_190, 406)], 20)));
+        // Names the subsetter drops, and those of other platforms, may reach anywhere.
+        assert!(name_sound(&name(
+            &[(3, 1, 10, 65_190, 406), (1, 0, 1, 65_190, 406)],
+            20
+        )));
+        // More of the names kept than their storage holds in 16 bits, though each lies in it.
+        let long: Vec<_> = (0..3).map(|id| (3, 1, id, 30_000, 0)).collect();
+        assert!(!name_sound(&name(&long, 30_000)));
+        // A table that ends within its records, or before its storage.
+        let mut cut = name(&[(3, 1, 1, 10, 0)], 10);
+        cut.truncate(12);
+        assert!(!name_sound(&cut));
+        // Other versions, and a table too short for one, are left to the subsetter.
+        assert!(name_sound(&[0, 1, 0, 0]));
+        assert!(name_sound(&[0]));
+        // A font whose family name reaches past 64 KiB is refused, as one with a sound table is
+        // not (found by the fuzz target `font`, where krilla's subsetting panicked on it).
+        let font = include_bytes!("../fonts/Inter-Regular.ttf").to_vec();
+        assert!(FontDb::new().add_font_data(font.clone()).is_ok());
+        let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+        let entry = (0..tables)
+            .map(|table| 12 + table * 16)
+            .find(|&entry| &font[entry..entry + 4] == b"name")
+            .expect("a name table");
+        let start = usize::try_from(u32::from_be_bytes(
+            font[entry + 8..entry + 12].try_into().expect("offset"),
+        ))
+        .expect("offset");
+        let count = usize::from(u16::from_be_bytes([font[start + 2], font[start + 3]]));
+        let mut broken = font;
+        for record in (0..count).map(|record| start + 6 + record * 12) {
+            if broken[record + 6..record + 8] == [0, 1] {
+                broken[record + 8..record + 12].copy_from_slice(&[0xFE, 0xA6, 0x01, 0x96]);
+            }
+        }
+        assert!(matches!(
+            FontDb::new().add_font_data(broken),
+            Err(FontError::InvalidFont)
+        ));
     }
 
     #[test]
