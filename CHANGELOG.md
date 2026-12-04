@@ -5,6 +5,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-04
+
 ### Added
 
 - Sign a finished PDF, made by Fagus earlier or by any other program, as it is: as an incremental update, so that the PDF stays byte for byte the start of the signed one, as for an invoice stored when it was issued and signed later. `Fagus::sign($pdf, $signature)` and `Fagus::signFile($path, $signature)` in PHP, returning a `Sign` with `password()`, `render()`, `bytes()`, `save()`, `inline()` and `download()`; `Fagus::sign()` in Laravel, which also takes `PendingPdf`s and returns a `PendingSign` with responses, `store()` and `signFromDisk()`; `fagus sign in.pdf -o out.pdf --sign-p12 …` on the command line, with the signing options of `render` and `--sign-area PAGE,X,Y,W,H`, which places a visible signature for `fagus render` too; `Sign` and `fagus::sign` in Rust; and the message `G` in the worker protocol, which asks `S`, `T` and `V` as a render does and is answered with `P` or `E`. Every kind of signature of a render works (PAdES B-B to B-LTA, a signer of the caller's own, timestamps, validation data, certification), invisible or placed with `visibleAt()` in an area of a page, in points from the top left corner of the page as it shows, whatever its rotation; `visibleOn()` needs the HTML of a document and is refused. Pages, links, form fields, tags, attachments and metadata are kept, a PDF/A stays the PDF/A of its level and a PDF/UA stays PDF/UA, a visible signature of a tagged PDF tagged as a form field (checked by veraPDF in the release gates, signed Factur-X invoices by Mustang too), and an encrypted PDF (AES-256) is signed with one of its passwords, the owner password where its permissions forbid adding form fields, and keeps its encryption. A PDF signed already gets another signature beside its own, always in a new field; a PDF certified or locked (PDF 2.0) to allow no changes is refused, as is a certification of a PDF signed or certified already. PDFs of other programs are read as they come: cross-reference tables and streams, object streams, Flate with or without a predictor, fields nested in fields, and the page tree walked page by page, which refuses a tree whose counts are wrong. The memory budget and time limit of a merge apply, with the PDF and what its streams decode to counted against the budget. Protocol 1 stays: a worker older than 1.4.0 answers `G` with an `E` without `id`, and the PHP package refuses to sign with such a binary before it sends anything, with an `EngineException` ([pdf.md](docs/pdf.md#sign-a-finished-pdf)).
@@ -241,7 +243,8 @@ The first release: a native engine that turns HTML and CSS into PDF the way Chro
 - No network access and no scripts: resources come only from `data:` URLs, the caller and files inside the document's root directory.
 - Limits on nesting, grids, frames, images and the size of substituted values, so that hostile documents render in bounded time and memory, and a panic becomes an error instead of ending the caller. The engine has no `unsafe` code of its own.
 
-[Unreleased]: https://github.com/nforst/fagus/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/nforst/fagus/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/nforst/fagus/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/nforst/fagus/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/nforst/fagus/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/nforst/fagus/compare/v1.1.1...v1.2.0
