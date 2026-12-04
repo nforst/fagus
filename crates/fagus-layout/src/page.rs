@@ -1635,13 +1635,34 @@ pub fn paginate(
                 let mut parts = Vec::new();
                 if let Some(content) = page.fragments.first() {
                     let end = page_box.area.y + page_box.content_height();
-                    overflow_parts(content, (Au::ZERO, false), None, end, &mut parts);
+                    overflow_parts(content, (Au::ZERO, false), None, Edge::End(end), &mut parts);
                     // A fixed box that lies wholly below the page area of a document of one page
                     // is content of the document there, for which Chrome adds the page its top
                     // falls on (and shows it there), unlike on the last of more pages.
                     if index == 0 && last == 0 {
                         fixed_below(content, Au::ZERO, end, &mut parts);
                     }
+                }
+                parts
+                    .into_iter()
+                    .map(|(top, bottom)| (top - page_box.area.y, bottom - page_box.area.y))
+                    .collect()
+            })
+            .collect();
+        // And those above the start of its page area, which a negative margin moves up there
+        // (on the pages after the first): Chrome, which lays the page areas end to end, shows
+        // them on the pages before, where they lie in that flow.
+        let underflows: Vec<Vec<(Au, Au)>> = pages
+            .iter()
+            .zip(&page_boxes)
+            .enumerate()
+            .map(|(index, (page, page_box))| {
+                let mut parts = Vec::new();
+                if index > 0
+                    && let Some(content) = page.fragments.first()
+                {
+                    let start = Edge::Start(page_box.area.y);
+                    overflow_parts(content, (Au::ZERO, false), None, start, &mut parts);
                 }
                 parts
                     .into_iter()
@@ -1725,6 +1746,31 @@ pub fn paginate(
                     shift: (area.x - source.x, area.y - source.y - distance),
                     from: source.y + distance,
                     to: source.y + distance + page_boxes[to].content_height(),
+                });
+            }
+        }
+        // The parts above the start of a page area show on the pages before it that they reach
+        // onto, from the first above their top to the last above their bottom.
+        for (from, parts) in underflows.iter().enumerate().filter(|_| sorted) {
+            let before = &starts[..from];
+            let runs: Vec<(usize, usize)> = parts
+                .iter()
+                .map(|&(top, bottom)| {
+                    let (top, bottom) = (starts[from] + top, starts[from] + bottom);
+                    let first = before.partition_point(|&start| start <= top).saturating_sub(1);
+                    (first, before.partition_point(|&start| start < bottom))
+                })
+                .filter(|&(first, end)| first < end)
+                .collect();
+            let onto = reached_pages(&runs, &mut budget);
+            let source = page_boxes[from].area;
+            for to in onto {
+                let (area, distance) = (page_boxes[to].area, starts[from] - starts[to]);
+                pages[to].carried.push(Carried {
+                    page: from,
+                    shift: (area.x - source.x, area.y - source.y + distance),
+                    from: source.y - distance,
+                    to: source.y - distance + page_boxes[to].content_height(),
                 });
             }
         }
@@ -1905,15 +1951,34 @@ fn added_page(
     Page::new(content, page_box, layouter.tree, shrink)
 }
 
+/// An edge of a page area that content reaches past: its end, below which content shows on the
+/// pages after, or its start, above which content (moved up by a negative margin) shows on the
+/// pages before.
+#[derive(Clone, Copy)]
+enum Edge {
+    End(Au),
+    Start(Au),
+}
+
+impl Edge {
+    /// Whether the part from `top` to `bottom` reaches past the edge.
+    fn passed(self, (top, bottom): (Au, Au)) -> bool {
+        match self {
+            Self::End(end) => bottom > end,
+            Self::Start(start) => top < start,
+        }
+    }
+}
+
 /// Collects the parts of the content of `fragment` (lying `origin` below the top of the page)
-/// that reach below `end`, as far as its scrollable overflow goes: its monolithic content (lines,
+/// that reach past `edge`, as far as its scrollable overflow goes: its monolithic content (lines,
 /// images, boxes laid out whole, and all boxes inside those, `whole`), cut to the boxes around
 /// them that clip their overflow (`clip`), and not fixed boxes, which every page repeats.
 fn overflow_parts(
     fragment: &Fragment,
     (origin, whole): (Au, bool),
     clip: Option<(Au, Au)>,
-    end: Au,
+    edge: Edge,
     parts: &mut Vec<(Au, Au)>,
 ) {
     let top = origin + fragment.rect.y;
@@ -1922,7 +1987,7 @@ fn overflow_parts(
         let (top, bottom) = clip.map_or((top, bottom), |(above, below)| {
             (top.max(above), bottom.min(below))
         });
-        if bottom > end && bottom > top {
+        if edge.passed((top, bottom)) && bottom > top {
             parts.push((top, bottom));
         }
     };
@@ -1963,7 +2028,7 @@ fn overflow_parts(
                 _ => clip,
             };
             for child in &fragment.children {
-                overflow_parts(child, (top, whole), clip, end, parts);
+                overflow_parts(child, (top, whole), clip, edge, parts);
             }
         }
     }

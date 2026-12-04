@@ -132,7 +132,8 @@ impl<'p> Carrier<'p> {
                 .as_ref()?;
             // A transformed box shows where its transform moves it (see `stitched`), not by its
             // untransformed box as well, which drew it twice where both reach onto the page.
-            let moved = stitching && index - carried.page <= crate::stitched::REACH;
+            // (Content of a later page, moved above its page area, shows where it lies.)
+            let moved = stitching && carried.page < index && index - carried.page <= crate::stitched::REACH;
             reaching_into(
                 &reach.content,
                 Au::ZERO,
@@ -497,5 +498,48 @@ mod tests {
             source(&content.children[2]),
             Some(std::ptr::from_ref(&own_root.children[0]))
         );
+    }
+    #[test]
+    fn paints_content_moved_above_a_page_area_on_the_page_before() {
+        // The lines of the box moved up above the second page area by its negative margin show
+        // at the bottom of the first page, where Chrome prints them.
+        let css = "@page { size: 400px 300px; margin: 0 } body { margin: 0; font: 16px/20px Inter }
+                   p { margin: 0 }";
+        let document = Document::parse_html(
+            "<!DOCTYPE html><div style='height: 290px'></div><p>title</p>
+             <div style='margin-top: -100px; margin-left: 200px'><p>moved</p></div>",
+        );
+        let user_agent = fagus_css::Stylesheet::parse(
+            fagus_style::USER_AGENT_CSS,
+            fagus_css::Origin::UserAgent,
+            "ua.css",
+        );
+        let author = fagus_css::Stylesheet::parse(css, fagus_css::Origin::Author, "style");
+        let environment = fagus_css::MediaEnvironment::default();
+        let rules = fagus_css::RuleSet::new(&[&user_agent, &author], &environment);
+        let styled = fagus_style::compute_styles(&document, &rules, (environment.width, environment.height));
+        let mut fonts = fagus_text::FontDb::new();
+        fonts.add_default_fonts();
+        let images = fagus_layout::Images::default();
+        let pages = fagus_layout::layout(&document, &styled, &rules, &fonts, &images);
+        let lists = crate::paint(&pages, &fonts, &images, false);
+        let runs = |page: usize| -> Vec<(f32, f32)> {
+            lists[page]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    crate::Item::Text { x, y, .. } => Some((*x, *y)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(lists.len(), 2);
+        // On the first page: `moved`, from 220px down (its baseline lower), and on the second
+        // the title at the top, and `moved` again above the page, cut off by the page area.
+        let first = runs(0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 200.0);
+        assert!((220.0..240.0).contains(&first[0].1), "{first:?}");
+        assert!(runs(1).iter().any(|&(x, y)| x == 0.0 && (0.0..20.0).contains(&y)));
     }
 }

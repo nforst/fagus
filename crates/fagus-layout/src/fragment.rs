@@ -304,9 +304,10 @@ pub struct Page {
     pub carried: Vec<Carried>,
 }
 
-/// Content of an earlier page that reaches past the end of its page area onto a later page: as
-/// Chrome lays the page areas of a document end to end, what overflows one page area (monolithic
-/// content taller than the page, relatively positioned boxes) shows on the pages after it.
+/// Content of another page that reaches past its page area onto this page: as Chrome lays the
+/// page areas of a document end to end, what overflows one page area (monolithic content taller
+/// than the page, relatively positioned boxes) shows on the pages after it, and what a negative
+/// margin moves above the start of one on the pages before it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Carried {
     /// The index of the page whose content reaches here.

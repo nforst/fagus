@@ -407,3 +407,28 @@ fn adds_no_page_for_a_last_line_that_ends_right_at_the_end_of_a_page() {
     let pages = render("body { line-height: 600px }", "one<br>two");
     assert_eq!(pages.len(), 4);
 }
+
+#[test]
+fn shows_content_moved_above_the_page_area_on_the_page_before() {
+    // The title does not fit below the 290px box and moves to the second page; the box after it
+    // moves up 100px with its negative margin, so its two lines lie 80px to 40px above the top
+    // of that page area. Chrome, which lays the page areas end to end, shows them at the bottom
+    // of the first page (220px to 260px down), and not on the second.
+    let pages = render(
+        "",
+        "<div style='height: 290px'></div><p>title</p>
+         <div style='margin-top: -100px'><p>moved</p><p>up</p></div>",
+    );
+    assert_eq!(pages.len(), 2);
+    assert_eq!(place(&pages, "moved"), Some((1, 0.0, -80.0)));
+    assert_eq!(carried(&pages, 0), [1]);
+    assert_eq!(carried(&pages, 1), [0_usize; 0]);
+    let shown = pages[0].carried[0];
+    assert_eq!(
+        (shown.shift.1.to_px(), shown.from.to_px(), shown.to.to_px()),
+        (300.0, -300.0, 0.0)
+    );
+    // Above the first page there is no page to show it on.
+    let pages = render("", "<p style='margin-top: -100px'>gone</p><p>x</p>");
+    assert_eq!(carried(&pages, 0), [0_usize; 0]);
+}
