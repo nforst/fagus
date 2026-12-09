@@ -794,7 +794,9 @@ fn in_margin_box<T>(layouter: &Layouter<'_>, style: &ComputedStyle, lay_out: imp
         .and_then(|index| layouter.page_values.borrow().get(index).copied())
         .unwrap_or_else(|| i32::try_from(index).unwrap_or(i32::MAX));
     let outer = layouter.margin_page_value.replace(margin_page_value(style, page));
+    let outer_box = layouter.in_margin_box.replace(true);
     let result = lay_out();
+    layouter.in_margin_box.set(outer_box);
     layouter.margin_page_value.set(outer);
     result
 }

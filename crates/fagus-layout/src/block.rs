@@ -625,9 +625,24 @@ pub(crate) const LEFT: usize = 3;
 /// fills that width and whether its own heights give way (see `Layouter::table_fills`,
 /// `Layouter::table_unsized`), how much its rows grow (see `Layouter::table_grow`)
 /// and the height of its containing block, for a percentage height, and whether its cells are
-/// aligned on the baseline of their rows (see `Layouter::table`), and the width of the containing
-/// block where the table started, whose rows it keeps on later pages (see `Layouter::table`).
-pub(crate) type TableKey = (BoxId, Au, (bool, bool), Au, Option<Au>, bool, Option<Au>);
+/// aligned on the baseline of their rows (see `Layouter::table`), the width of the containing
+/// block where the table started, whose rows it keeps on later pages (see `Layouter::table`),
+/// and, for a table in a margin box whose cells show page numbers or named strings, the page it
+/// is laid out for (see [`TablePage`]): the text of its cells differs from page to page.
+pub(crate) type TableKey = (
+    BoxId,
+    Au,
+    (bool, bool),
+    Au,
+    Option<Au>,
+    bool,
+    Option<Au>,
+    Option<TablePage>,
+);
+
+/// The page number and count, and the value of the page counter of the margin box, that a
+/// table in a margin box is laid out for (see [`Layouter::table_page`]).
+pub(crate) type TablePage = ((usize, usize), Option<i32>);
 
 pub struct Layouter<'a> {
     pub tree: &'a BoxTree,
@@ -681,6 +696,9 @@ pub struct Layouter<'a> {
     /// The value of the page counter in the margin box being laid out, where it resets, sets or
     /// increments the counter of its own.
     pub(crate) margin_page_value: std::cell::Cell<Option<i32>>,
+    /// Whether a margin box is being laid out: the running elements in it are laid out again on
+    /// every page, with that page's number and named strings.
+    pub(crate) in_margin_box: std::cell::Cell<bool>,
     /// Where an `@page` rule resets the `footnote` counter for the page being laid out (or the
     /// page the footnote being laid out is called on): the number of the first footnote called
     /// on the page (from 0, in document order) and the value the counter is reset to. The
@@ -1005,6 +1023,7 @@ impl<'a> Layouter<'a> {
             page_number: std::cell::Cell::new((1, 0)),
             page_values: RefCell::default(),
             margin_page_value: std::cell::Cell::new(None),
+            in_margin_box: std::cell::Cell::new(false),
             footnote_numbering: std::cell::Cell::new(None),
             footnote_area: RefCell::default(),
             column_footnotes: tree

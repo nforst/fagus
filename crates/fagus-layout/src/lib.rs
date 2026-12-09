@@ -420,6 +420,41 @@ mod tests {
     }
 
     #[test]
+    fn numbers_the_pages_in_tables_of_running_elements() {
+        // The layout of a table is kept for every page it is on, but a running element is laid
+        // out on each page with that page's number: in a table, an inline table (whose layout
+        // was kept for the width of its line too) and with the page counter of a margin box of
+        // its own, where the same element shows twice on a page.
+        let html = "<style>
+               @page { size: 400px 200px; margin: 40px;
+                 @top-center { content: element(footer); counter-increment: page 100; }
+                 @bottom-center { content: element(footer); } }
+               body { font-family: Inter; margin: 0 }
+               .footer { position: running(footer); }
+               .number::after { content: counter(page); }
+               .total::after { content: counter(pages); }
+               .page { height: 120px; break-after: page; }
+             </style>
+             <div class=footer>
+               <table><tr><td>T<span class=number></span>/<span class=total></span></td></tr></table>
+               <table style='display: inline-table'><tr><td>I<span class=number></span></td></tr></table>
+             </div>"
+            .to_owned()
+            + &"<div class=page></div>".repeat(10)
+            + "<div>Ende</div>";
+        let pages = render(&html);
+        assert_eq!(pages.len(), 11);
+        for (index, page) in pages.iter().enumerate() {
+            let n = index + 1;
+            assert_eq!(
+                margin_text(page),
+                format!("T|{}|/|11|I|{}|T|{n}|/|11|I|{n}|", n + 100, n + 100),
+                "page {n}"
+            );
+        }
+    }
+
+    #[test]
     fn ignores_content_that_combines_a_running_element_with_other_values() {
         // `element()` cannot be combined with other values (CSS Generated Content for Paged
         // Media 3, §1.2.1): such a declaration is invalid and the one before it holds; after

@@ -178,6 +178,9 @@ struct State {
     table_grow: Au,
     table_unsized: bool,
     page_number: (usize, usize),
+    /// The value of the page counter of the margin box being laid out (read, never changed by
+    /// layout, so not restored).
+    margin_page_value: Option<i32>,
     string_position: Option<usize>,
     inline_containing_height: Option<Au>,
     list_item_edges: Option<(Au, Au)>,
@@ -536,6 +539,7 @@ impl Layouter<'_> {
         let page_number = state.page_number;
         if !self.memo_limits().0 {
             state.page_number = (0, 0);
+            state.margin_page_value = None;
         }
         (state, page_number)
     }
@@ -582,6 +586,27 @@ impl Layouter<'_> {
             .retain(|id, _| !boxes.contains(id));
     }
 
+    /// The page (the page number and count, and the value of the page counter of the margin box)
+    /// that the layout of table `id` is kept for, where its cells show page numbers or named
+    /// strings, themselves or in boxes inside them (see [`page_dependent_boxes`]), and it is in
+    /// a margin box: a running element is laid out on each page with that page's values. `None`
+    /// keeps one layout for every page, as for a table that breaks across pages, whose rows on
+    /// each page come from the same layout (laying it out again on each would take time growing
+    /// with the square of its pages).
+    pub(crate) fn table_page(&self, id: BoxId) -> Option<crate::block::TablePage> {
+        if !self.in_margin_box.get() {
+            return None;
+        }
+        let page = self.page_number.get();
+        let tree = self.tree;
+        self.page_widths
+            .borrow_mut()
+            .get_or_insert_with(|| (page_dependent_boxes(tree), page))
+            .0
+            .contains(&id)
+            .then(|| (page, self.margin_page_value.get()))
+    }
+
     /// The state that layout reads and changes.
     fn state(&self) -> State {
         let (count, start) = self.blocks_placed.get();
@@ -590,6 +615,7 @@ impl Layouter<'_> {
             table_grow: self.table_grow.get(),
             table_unsized: self.table_unsized.get(),
             page_number: self.page_number.get(),
+            margin_page_value: self.margin_page_value.get(),
             string_position: self.string_position.get(),
             inline_containing_height: self.inline_containing_height.get(),
             list_item_edges: self.list_item_edges.get(),

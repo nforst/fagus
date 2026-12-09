@@ -1436,6 +1436,7 @@ impl Layouter<'_> {
             None,
             self.is_unfragmented(),
             None,
+            self.table_page(id),
         ));
         let rows = if laid.heights.is_empty() {
             laid.empty_height
@@ -1516,6 +1517,7 @@ impl Layouter<'_> {
             containing_height,
             inline || self.is_unfragmented(),
             rows_from.filter(|&width| width != containing_width),
+            self.table_page(id),
         );
         self.laid_table_by(key)
     }
@@ -1525,9 +1527,10 @@ impl Layouter<'_> {
         if let Some(laid) = self.table_cache.borrow().get(&key) {
             return Rc::clone(laid);
         }
-        let (id, containing_width, fills, grow, containing_height, aligned, rows_from) = key;
-        let first = rows_from
-            .map(|width| self.laid_table_by((id, width, fills, grow, containing_height, aligned, None)));
+        let (id, containing_width, fills, grow, containing_height, aligned, rows_from, page) = key;
+        let first = rows_from.map(|width| {
+            self.laid_table_by((id, width, fills, grow, containing_height, aligned, None, page))
+        });
         let laid = Rc::new(self.lay_out_table(
             id,
             (containing_width, containing_height),
