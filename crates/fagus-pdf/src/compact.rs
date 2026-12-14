@@ -345,7 +345,10 @@ mod tests {
         let end = dictionary_end(pdf, start).expect("dictionary");
         let dictionary = std::str::from_utf8(&pdf[start..end]).expect("text").to_owned();
         let data = match key {
+            #[cfg(feature = "encrypt")]
             Some(key) => crate::encrypt::tests::decrypt(key, &pdf[data]),
+            #[cfg(not(feature = "encrypt"))]
+            Some(_) => unreachable!("nothing is encrypted without the feature `encrypt`"),
             None => pdf[data].to_vec(),
         };
         (dictionary, inflate(&data))
@@ -643,6 +646,7 @@ mod tests {
 
     /// The strings of an object, decoded (and decrypted with `key`), and the object with each
     /// string replaced by `()` and the value of `/Length` by `0`.
+    #[cfg(feature = "encrypt")]
     fn strings(object: &[u8], key: Option<&[u8; 32]>) -> (Vec<Vec<u8>>, String) {
         let mut strings = Vec::new();
         let mut rest = Vec::new();
@@ -682,6 +686,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encrypt")]
     fn encrypts_every_string_and_stream() {
         use crate::encrypt::tests::{decrypt, file_key};
         use crate::{Encryption, encrypt::Encryptor};

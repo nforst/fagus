@@ -225,7 +225,9 @@ pub(crate) struct Encryptor {
     /// The encryption dictionary, `<<` to `>>`.
     dictionary: String,
     /// Whether the owner password unlocked the file key (or made it): the permissions of the
-    /// PDF do not bind its owner.
+    /// PDF do not bind its owner. Only signing reads it, as it alone uses the items below that
+    /// allow `dead_code` without the feature `sign`.
+    #[cfg_attr(not(feature = "sign"), allow(dead_code))]
     owner: bool,
     /// Why encrypting failed, if it did.
     error: Option<PdfError>,
@@ -303,6 +305,7 @@ impl Encryptor {
     /// An encryptor for more objects of a PDF already encrypted: an incremental update. The
     /// file key comes from the PDF's encryption dictionary and a password of `encryption`, the
     /// owner password first, or else the empty user password a PDF that opens without one has.
+    #[cfg_attr(not(feature = "sign"), allow(dead_code))]
     pub(crate) fn unlocked(dictionary: &str, encryption: &Encryption) -> Result<Self, String> {
         let passwords = [
             encryption.owner_password.as_deref(),
@@ -337,11 +340,13 @@ impl Encryptor {
 
     /// Whether the owner password unlocked the file key: otherwise the PDF's permissions (`/P`)
     /// bind what is done with it.
+    #[cfg_attr(not(feature = "sign"), allow(dead_code))]
     pub(crate) fn owner(&self) -> bool {
         self.owner
     }
 
     /// The file key.
+    #[cfg_attr(not(feature = "sign"), allow(dead_code))]
     pub(crate) fn key(&self) -> &[u8; 32] {
         &self.key
     }
@@ -383,7 +388,7 @@ impl Encryptor {
             match byte {
                 b'(' => {
                     let end = parse::string_end(object, position)?;
-                    let encrypted = self.encrypt(&literal(&object[position + 1..end]))?;
+                    let encrypted = self.encrypt(&parse::literal(&object[position + 1..end]))?;
                     hex_string(&mut out, &encrypted);
                     position = end + 1;
                 }
@@ -393,7 +398,7 @@ impl Encryptor {
                 }
                 b'<' => {
                     let end = position + parse::find(&object[position..], b">")?;
-                    let encrypted = self.encrypt(&unhex(&object[position + 1..end]))?;
+                    let encrypted = self.encrypt(&parse::unhex(&object[position + 1..end]))?;
                     hex_string(&mut out, &encrypted);
                     position = end + 1;
                 }
@@ -532,74 +537,6 @@ fn wrap(intermediate: &[u8; 32], key: &[u8; 32]) -> Vec<u8> {
         .encrypt_padded_vec::<NoPadding>(key)
 }
 
-/// The bytes of a literal string, between its parentheses (ISO 32000-2, §7.3.4.2).
-pub(crate) fn literal(string: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(string.len());
-    let mut position = 0;
-    while let Some(&byte) = string.get(position) {
-        position += 1;
-        match byte {
-            b'\\' => {
-                let Some(&escaped) = string.get(position) else {
-                    break;
-                };
-                position += 1;
-                match escaped {
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0C),
-                    b'0'..=b'7' => {
-                        let mut value = u32::from(escaped - b'0');
-                        for _ in 0..2 {
-                            match string.get(position) {
-                                Some(&digit @ b'0'..=b'7') => {
-                                    value = value * 8 + u32::from(digit - b'0');
-                                    position += 1;
-                                }
-                                _ => break,
-                            }
-                        }
-                        // High-order overflow is ignored.
-                        out.push(value as u8);
-                    }
-                    // A backslash at the end of a line continues the string on the next.
-                    b'\r' => {
-                        if string.get(position) == Some(&b'\n') {
-                            position += 1;
-                        }
-                    }
-                    b'\n' => {}
-                    other => out.push(other),
-                }
-            }
-            // An end of line in the string is a line feed, however it is written.
-            b'\r' => {
-                if string.get(position) == Some(&b'\n') {
-                    position += 1;
-                }
-                out.push(b'\n');
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// The bytes of a hexadecimal string, between its angle brackets; a missing last digit is 0.
-pub(crate) fn unhex(string: &[u8]) -> Vec<u8> {
-    let digits: Vec<u8> = string
-        .iter()
-        .filter_map(|&byte| (byte as char).to_digit(16))
-        .map(|digit| digit as u8)
-        .collect();
-    digits
-        .chunks(2)
-        .map(|pair| pair[0] << 4 | pair.get(1).copied().unwrap_or(0))
-        .collect()
-}
-
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes
@@ -619,6 +556,7 @@ fn hex_string(out: &mut Vec<u8>, bytes: &[u8]) {
 /// The file key of a PDF encrypted with AES-256 (`/V 5`, `/R 6`) from its encryption dictionary
 /// and a password, user or owner (Algorithm 2.A of ISO 32000-2), with whether it is the owner's;
 /// `None` for a wrong password or another kind of encryption.
+#[cfg_attr(not(feature = "sign"), allow(dead_code))]
 pub(crate) fn unlock(dictionary: &str, password: &str) -> Option<([u8; 32], bool)> {
     let entry = |key: &str| parse::entry(dictionary, key).map(str::trim);
     if entry("/V")? != "5" || entry("/R")? != "6" || entry("/Filter")? != "/Standard" {
@@ -627,9 +565,9 @@ pub(crate) fn unlock(dictionary: &str, password: &str) -> Option<([u8; 32], bool
     let value = |key: &str| -> Option<Vec<u8>> {
         let text = entry(key)?;
         Some(if text.starts_with('(') {
-            literal(text.get(1..text.len() - 1)?.as_bytes())
+            parse::literal(text.get(1..text.len() - 1)?.as_bytes())
         } else {
-            unhex(text.trim_matches(['<', '>']).as_bytes())
+            parse::unhex(text.trim_matches(['<', '>']).as_bytes())
         })
     };
     let (o, u, oe, ue) = (value("/O")?, value("/U")?, value("/OE")?, value("/UE")?);
@@ -656,6 +594,7 @@ pub(crate) fn unlock(dictionary: &str, password: &str) -> Option<([u8; 32], bool
 
 /// Data encrypted with a file key (an initialization vector, then AES-256 in CBC mode with
 /// PKCS #7 padding), decrypted; `None` if it is not.
+#[cfg_attr(not(feature = "sign"), allow(dead_code))]
 pub(crate) fn decrypt(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 32 || !data.len().is_multiple_of(16) {
         return None;
@@ -681,7 +620,7 @@ pub(crate) mod tests {
             .trim()
             .parse()
             .expect("a number");
-        let perms = unhex(
+        let perms = parse::unhex(
             parse::entry(dictionary, "/Perms")
                 .expect("Perms")
                 .trim()
@@ -699,8 +638,8 @@ pub(crate) mod tests {
     /// The bytes of a literal or hexadecimal string, with its delimiters.
     pub(crate) fn decode(string: &[u8]) -> Vec<u8> {
         match string {
-            [b'(', inner @ .., b')'] => literal(inner),
-            [b'<', inner @ .., b'>'] => unhex(inner),
+            [b'(', inner @ .., b')'] => parse::literal(inner),
+            [b'<', inner @ .., b'>'] => parse::unhex(inner),
             _ => panic!("not a string"),
         }
     }
@@ -721,22 +660,12 @@ pub(crate) mod tests {
             /Perms<26603a944b3d42818734650496c91460>/R 6/StmF/StdCF/StrF/StdCF\
             /U<e64ef3b53f76d13590eb0ae22920831f4a0c15226828ebec162851f4ff2ff9c14427dd377aa9c5eba2923827ee75349d>\
             /UE<972a6afe4e3dc236bb5b179b57ff16932bdf06846ce6255a8f3a7f13cff4d457>/V 5>>";
-        let key: [u8; 32] = unhex(b"2b2e597f904ed597b9190dd975bce47985f488287b1b184987172eb54a911e4e")
+        let key: [u8; 32] = parse::unhex(b"2b2e597f904ed597b9190dd975bce47985f488287b1b184987172eb54a911e4e")
             .try_into()
             .expect("32 bytes");
         assert_eq!(file_key(dictionary, "user"), Some((key, false)));
         assert_eq!(file_key(dictionary, "owner"), Some((key, true)));
         assert_eq!(file_key(dictionary, "User"), None);
-    }
-
-    #[test]
-    fn reads_literal_strings() {
-        assert_eq!(literal(b"a\\(b\\)c\\\\"), b"a(b)c\\");
-        assert_eq!(literal(b"\\n\\r\\t\\b\\f"), b"\n\r\t\x08\x0c");
-        assert_eq!(literal(b"\\101\\0612\\7"), b"A12\x07");
-        assert_eq!(literal(b"line\\\r\nnext\r\nend\rx"), b"linenext\nend\nx");
-        assert_eq!(literal(b"\\q"), b"q");
-        assert_eq!(unhex(b"48 65 6c6C 7"), b"Hell\x70");
     }
 
     #[test]
@@ -820,7 +749,7 @@ pub(crate) mod tests {
         );
         let params = parse::entry(&text, "/Params").expect("Params");
         let string = |key| {
-            unhex(
+            parse::unhex(
                 parse::entry(params, key)
                     .expect(key)
                     .trim()

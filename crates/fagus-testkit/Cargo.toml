@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 # With the features of the command line tool, so that CI builds both from the same compiled crates.
-fagus = { workspace = true, features = ["parallel"] }
+fagus = { workspace = true, features = ["parallel", "sign", "encrypt"] }
 fagus-dom.workspace = true
 clap.workspace = true
 anyhow.workspace = true

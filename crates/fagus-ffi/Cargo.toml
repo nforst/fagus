@@ -21,7 +21,8 @@ name = "fagus_ffi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-fagus.workspace = true
+# Always with signing and encryption, which the requests it shares with fagus-cli (request.rs) take.
+fagus = { workspace = true, features = ["sign", "encrypt"] }
 serde.workspace = true
 serde_json.workspace = true
 rayon = { workspace = true, optional = true }

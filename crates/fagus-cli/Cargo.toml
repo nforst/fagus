@@ -15,7 +15,8 @@ documentation = "https://fagus.niklasforst.de/docs/cli"
 workspace = true
 
 [dependencies]
-fagus.workspace = true
+# Always with signing and encryption, which the commands and the worker protocol offer.
+fagus = { workspace = true, features = ["sign", "encrypt"] }
 clap.workspace = true
 anyhow.workspace = true
 serde.workspace = true

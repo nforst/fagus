@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 # Without `parallel`, which the fuzz targets avoid: they build this crate too, and features add up.
-fagus = { workspace = true, features = ["inspect"] }
+# With `sign` and `encrypt`, which the fuzz targets and the rest of the workspace have.
+fagus = { workspace = true, features = ["inspect", "sign", "encrypt"] }
 fagus-dom.workspace = true
 fagus-layout.workspace = true

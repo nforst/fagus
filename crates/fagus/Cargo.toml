@@ -27,13 +27,31 @@ thiserror.workspace = true
 rustc-hash.workspace = true
 
 [features]
-default = ["parallel"]
+default = ["parallel", "sign", "encrypt"]
 # Writes the PDF on a pool of threads (see the feature of fagus-pdf).
 parallel = ["fagus-pdf/parallel"]
+# Digital signatures: `Signature`, `Document::sign`, `Sign` and `sign()`. Signing an encrypted
+# PDF needs `encrypt` as well.
+sign = ["fagus-pdf/sign"]
+# Password protection: `Encryption`, `Permission` and `Document::encrypt`.
+encrypt = ["fagus-pdf/encrypt"]
 # Keeps the parsed document and the laid-out pages of a render for the checks of
 # crates/fagus-invariants. Not part of the API: it shows the types of other crates, which change
 # in any release.
 inspect = []
+
+# The tests of signing and encryption need their features; interplay.rs needs both.
+[[test]]
+name = "sign"
+required-features = ["sign"]
+
+[[test]]
+name = "encryption"
+required-features = ["encrypt"]
+
+[[test]]
+name = "interplay"
+required-features = ["sign", "encrypt"]
 
 [dev-dependencies]
 flate2.workspace = true

@@ -8,9 +8,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use fagus::{
-    Conformance, Date, Document, Encryption, Engine, Error, Limits, Merge, PageRanges, PdfError, Signature,
-};
+#[cfg(feature = "encrypt")]
+use fagus::Encryption;
+#[cfg(feature = "sign")]
+use fagus::Signature;
+use fagus::{Conformance, Date, Document, Engine, Error, Limits, Merge, PageRanges, PdfError};
 use hayro_syntax::Pdf;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object};
 use hayro_syntax::page::Rotation;
@@ -428,6 +430,7 @@ fn merges_pdfa_and_factur_x_into_a_pdf_without_their_attachments() {
 }
 
 #[test]
+#[cfg(feature = "sign")]
 fn leaves_out_links_tags_outlines_forms_and_signatures() {
     let html = "<!doctype html><html lang=de><title>Alles</title>\
         <h1>Kapitel</h1><p><a href='https://example.com/'>Link</a> <a href='#zwei'>intern</a></p>\
@@ -608,17 +611,20 @@ fn says_which_pdf_it_cannot_merge_and_why() {
             "the PDF at index 1 is encrypted; only PDFs without encryption can be merged"
         );
     }
-    let owner_only = engine()
-        .render(
-            &pages("A4", &["Geschützt"])
-                .encrypt(Encryption::new().owner_password("eigentümer").permissions([])),
-        )
-        .expect("rendered")
-        .pdf;
-    assert!(matches!(
-        error(Merge::new().add(owner_only)),
-        PdfError::Encrypted { input: 0 }
-    ));
+    #[cfg(feature = "encrypt")]
+    {
+        let owner_only = engine()
+            .render(
+                &pages("A4", &["Geschützt"])
+                    .encrypt(Encryption::new().owner_password("eigentümer").permissions([])),
+            )
+            .expect("rendered")
+            .pdf;
+        assert!(matches!(
+            error(Merge::new().add(owner_only)),
+            PdfError::Encrypted { input: 0 }
+        ));
+    }
 
     // A key longer than the revision of its encryption allows, which hayro-syntax panics on.
     let tree = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";

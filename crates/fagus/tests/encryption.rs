@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fagus::{Conformance, Date, Document, Encryption, Engine, Permission, Signature};
+#[cfg(feature = "sign")]
+use fagus::Signature;
+use fagus::{Conformance, Date, Document, Encryption, Engine, Permission};
 
 const HTML: &str = "<!doctype html><html lang=de><title>Gehaltsabrechnung</title>\
     <h1>Gehalt</h1><p>Text mit <a href='https://example.com/'>Link</a></p>";
@@ -247,6 +249,7 @@ fn prepares_passwords_beyond_ascii_with_saslprep() {
 }
 
 #[test]
+#[cfg(feature = "sign")]
 fn signs_encrypted_pdfs() {
     let p12 = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),

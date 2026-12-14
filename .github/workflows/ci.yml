@@ -44,6 +44,34 @@ jobs:
       - run: cargo +1.97.0 build --workspace --all-targets --locked
       - run: cargo +1.97.0 test --workspace --locked
 
+  # The library without its default features and with `sign` or `encrypt` alone (docs/rust.md,
+  # Features): the code behind each feature builds, without warnings, and the tests pass. The rest
+  # of the workspace turns both on, so the other jobs build only that. Each combination compiles
+  # other code, which Rust 1.97.0 (rust-version) builds as well.
+  features:
+    name: features (${{ matrix.features }})
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - --no-default-features
+          - --no-default-features --features sign
+          - --no-default-features --features encrypt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy -p fagus -p fagus-pdf --all-targets --locked ${{ matrix.features }}
+      - run: cargo test -p fagus -p fagus-pdf --locked ${{ matrix.features }}
+      - run: cargo +1.97.0 build -p fagus -p fagus-pdf --all-targets --locked ${{ matrix.features }}
+
   # The sandbox of the binary on Linux (crates/fagus-cli/src/sandbox.rs, docs/cli.md#sandbox): a
   # sandboxed thread cannot open sockets, start programs or read and write files outside its
   # directories, and renders the corpus to the same bytes as outside; the binary limits what a

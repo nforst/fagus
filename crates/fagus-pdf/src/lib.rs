@@ -9,7 +9,14 @@ mod avif;
 mod clip_text;
 mod compact;
 mod decode;
+#[cfg(feature = "encrypt")]
 mod encrypt;
+// Without the feature `encrypt`, what writing and signing use of it is a stand-in that never
+// encrypts.
+#[cfg(not(feature = "encrypt"))]
+mod unencrypted;
+#[cfg(not(feature = "encrypt"))]
+use unencrypted as encrypt;
 mod filtered;
 pub mod foreign_layers;
 mod forms;
@@ -28,6 +35,7 @@ mod problems;
 mod raster;
 mod rasterizer;
 mod shadow;
+#[cfg(feature = "sign")]
 pub mod sign;
 mod small_caps;
 pub mod svg;
@@ -41,6 +49,7 @@ mod update;
 mod view;
 mod xmp;
 
+#[cfg(feature = "encrypt")]
 pub use encrypt::{Encryption, Permission};
 pub use forms::{ButtonAction, Field, FieldKind, FieldWidget};
 pub use merge::{MergeInput, MergeOptions, Merged, PageRanges};
@@ -334,6 +343,7 @@ pub struct Options {
     /// The passwords and permissions of an encrypted PDF. PDF/A forbids encryption, so it
     /// cannot go with `conformance`; with `accessible`, it allows the extraction for
     /// accessibility, as PDF/UA requires.
+    #[cfg(feature = "encrypt")]
     pub encryption: Option<Encryption>,
     /// The fields of an interactive form.
     pub fields: Vec<Field>,
@@ -449,6 +459,7 @@ pub fn write(
     metadata: &Metadata,
     options: &Options,
 ) -> Result<Written, PdfError> {
+    #[cfg(feature = "encrypt")]
     if options.encryption.is_some() && options.conformance.is_some() {
         return Err(PdfError::Conformance {
             standard: standards(options),
@@ -461,6 +472,7 @@ pub fn write(
         return Err(PdfError::ImageQuality(quality));
     }
     // Before the document is written: a missing password fails without the work.
+    #[cfg(feature = "encrypt")]
     let mut encryptor = options
         .encryption
         .as_ref()
@@ -489,6 +501,7 @@ pub fn write(
     let catalog = &entries[..];
     // An encrypted PDF is written in the same pass as the object streams; unlike them, it must
     // not fail quietly.
+    #[cfg(feature = "encrypt")]
     if let Some(encryptor) = &mut encryptor {
         let pdf = compact::compact(&written.pdf, catalog, Some(encryptor)).ok_or_else(|| {
             encryptor

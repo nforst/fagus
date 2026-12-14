@@ -25,8 +25,8 @@ use rsa::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
 use sha2::{Digest as _, Sha256};
 use x509_cert::Certificate;
 
-use crate::encrypt::Encryptor;
-use crate::{Date, Encryption, PdfError};
+use crate::encrypt::{Encryption, Encryptor};
+use crate::{Date, PdfError};
 
 /// The algorithm of a signature, which follows from the signer's certificate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,7 +509,7 @@ const OVERHEAD: usize = 2048;
 const TIMESTAMP_ROOM: usize = 12 * 1024;
 
 /// Signs `pdf` as an incremental update. `time` is the time of signing unless the signature has
-/// its own. An encrypted PDF needs [`sign_encrypted`].
+/// its own. An encrypted PDF needs `sign_encrypted` (with the feature `encrypt`).
 pub fn sign(pdf: &[u8], signature: &Signature, time: Date) -> Result<Vec<u8>, PdfError> {
     sign_inner(pdf, signature, time, None, false)
         .map(|signed| signed.pdf)
@@ -527,13 +527,16 @@ pub fn sign(pdf: &[u8], signature: &Signature, time: Date) -> Result<Vec<u8>, Pd
 /// rather than signed over; and an encrypted PDF whose permissions forbid adding form fields
 /// needs its owner password. The PDF and what its streams decode to count against the memory
 /// budget of the running work, and its time limit is checked as the PDF is read and between
-/// steps.
+/// steps. Without the feature `encrypt`, there is no `encryption`, and an encrypted PDF is
+/// refused.
 pub fn sign_existing(
     pdf: &[u8],
     signature: &Signature,
     time: Date,
-    encryption: Option<&Encryption>,
+    #[cfg(feature = "encrypt")] encryption: Option<&Encryption>,
 ) -> Result<Signed, PdfError> {
+    #[cfg(not(feature = "encrypt"))]
+    let encryption = None;
     fagus_dom::budget::charge(fagus_dom::budget::Kind::Resources, pdf.len() as u64);
     fagus_dom::budget::check_time_now();
     if matches!(signature.placement, Some(Placement::Element(_))) {
@@ -568,6 +571,7 @@ pub struct Signed {
 /// Signs `pdf`, encrypted with AES-256 (as Fagus encrypts) and one of the passwords of
 /// `encryption`, as an incremental update encrypted with the same file key. An unencrypted
 /// `pdf` is signed as [`sign`] signs it.
+#[cfg(feature = "encrypt")]
 pub fn sign_encrypted(
     pdf: &[u8],
     signature: &Signature,
@@ -601,16 +605,23 @@ fn sign_inner(
     let allowance = update::allowance();
     let mut file = update::File::read_within(pdf, &allowance)
         .ok_or("the PDF's cross-reference sections could not be read")?;
-    let mut encryptor = match (file.encryption()?, encryption) {
+    let mut encryptor: Option<Encryptor> = match (file.encryption()?, encryption) {
         (None, _) => None,
+        #[cfg(feature = "encrypt")]
         (Some(dictionary), Some(encryption)) => Some(Encryptor::unlocked(&dictionary, encryption)?),
         // A finished PDF may open without a password, as viewers open it: with the empty user
         // password.
+        #[cfg(feature = "encrypt")]
         (Some(dictionary), None) if existing => Some(
             Encryptor::unlocked(&dictionary, &Encryption::new())
                 .map_err(|_| "the PDF is encrypted, and its password was not given")?,
         ),
+        #[cfg(feature = "encrypt")]
         (Some(_), None) => return Err("the PDF is encrypted, and its password was not given".to_owned()),
+        #[cfg(not(feature = "encrypt"))]
+        (Some(_), _) => {
+            return Err("the PDF is encrypted, which Fagus signs only with its feature `encrypt`".to_owned());
+        }
     };
     if let Some(encryptor) = &encryptor {
         file.unlock(*encryptor.key());
@@ -849,6 +860,18 @@ mod tests {
     use super::*;
     use crate::parse;
     use crate::{Conformance, Link, LinkTarget, Metadata, Options};
+
+    /// [`super::sign_existing`] as the tests call it, also without the feature `encrypt`, where
+    /// it takes no passwords: `encryption` is then always `None`.
+    #[cfg(not(feature = "encrypt"))]
+    fn sign_existing(
+        pdf: &[u8],
+        signature: &Signature,
+        time: Date,
+        _encryption: Option<&Encryption>,
+    ) -> Result<Signed, PdfError> {
+        super::sign_existing(pdf, signature, time)
+    }
 
     const PASSWORD: &str = "fagus-test-only";
     const TIME: Date = Date {
@@ -1465,6 +1488,7 @@ mod tests {
     }
 
     /// `sample` encrypted with a user and an owner password, from a fixed seed.
+    #[cfg(feature = "encrypt")]
     fn encryption() -> Encryption {
         Encryption::new()
             .user_password("benutzer")
@@ -1472,6 +1496,7 @@ mod tests {
             .seed([3; 32])
     }
 
+    #[cfg(feature = "encrypt")]
     fn encrypted_sample() -> Vec<u8> {
         let page = PageList {
             width: 200.0,
@@ -1503,6 +1528,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encrypt")]
     fn signs_existing_encrypted_pdfs_given_a_password() {
         let pdf = encrypted_sample();
         let error = sign_existing(&pdf, &pkcs12("rsa.p12"), TIME, None)
@@ -1516,6 +1542,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "encrypt"))]
+    fn refuses_encrypted_pdfs_without_the_feature_encrypt() {
+        let pdf = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/images/media/pdf/restricted.pdf"),
+        )
+        .expect("fixture");
+        let error = sign_existing(&pdf, &pkcs12("rsa.p12"), TIME, None)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("feature `encrypt`"), "{error}");
+    }
+
+    #[test]
+    #[cfg(feature = "encrypt")]
     fn signs_encrypted_pdfs_with_their_key() {
         let pdf = encrypted_sample();
         let signature = pkcs12("rsa.p12")
@@ -1568,10 +1608,7 @@ mod tests {
         .trim()
         .to_owned();
         assert_eq!(
-            crate::encrypt::decrypt(
-                &key,
-                &crate::encrypt::unhex(reason.trim_matches(['<', '>']).as_bytes())
-            ),
+            crate::encrypt::decrypt(&key, &parse::unhex(reason.trim_matches(['<', '>']).as_bytes())),
             Some(b"Gehaltsabrechnung".to_vec())
         );
         // The field reads back with its name.
@@ -1625,6 +1662,7 @@ mod tests {
 
     /// `qpdf --check` on an encrypted PDF, and its signatures as `qpdf --decrypt` writes them:
     /// the values as they were, the strings readable. Skipped without qpdf.
+    #[cfg(feature = "encrypt")]
     fn qpdf_check(name: &str, pdf: &[u8], password: &str) {
         if Command::new("qpdf").arg("--version").output().is_err() {
             eprintln!("no qpdf: {name} not checked with it");

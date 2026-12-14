@@ -22,6 +22,7 @@ mod missing_glyphs;
 mod palette_values;
 mod resources;
 mod sheets;
+#[cfg(feature = "sign")]
 mod sign;
 mod structure;
 mod svg_document;
@@ -45,19 +46,23 @@ use fagus_text::{Face, FontDb};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 pub use fagus_css::{Diagnostic, Severity};
+#[cfg(feature = "sign")]
 pub use fagus_pdf::sign::{
     Algorithm, Certification, Placement, Revocation, RevocationRequest, Signature, Signer, Timestamper,
     timestamp_request,
 };
 pub use fagus_pdf::{
-    Attachment, Conformance, Date, Encryption, InitialView, PageLayout, PageMode, PageRanges, PdfError,
-    Permission, Relationship, Zoom,
+    Attachment, Conformance, Date, InitialView, PageLayout, PageMode, PageRanges, PdfError, Relationship,
+    Zoom,
 };
+#[cfg(feature = "encrypt")]
+pub use fagus_pdf::{Encryption, Permission};
 pub use fagus_text::FontError;
 pub use layout_info::{Layout, LayoutBox, LayoutElement, LayoutPage, LayoutRow, RowSection};
 pub use limits::Limits;
 pub use merge::{Merge, merge};
 pub use resources::{BATCH, ResourceLoader};
+#[cfg(feature = "sign")]
 pub use sign::{Sign, sign};
 
 /// An error while rendering.
@@ -137,10 +142,12 @@ pub struct Document {
     /// Whether to keep the parsed document and the pages (see [`Document::inspect`]).
     #[cfg(feature = "inspect")]
     inspect: bool,
+    #[cfg(feature = "encrypt")]
     encryption: Option<Encryption>,
     /// How a viewer shows the PDF when it opens it, if the document says.
     initial_view: Option<InitialView>,
     /// The digital signature of the PDF, if any.
+    #[cfg(feature = "sign")]
     signature: Option<Signature>,
     /// How deep the document lies in SVG images with HTML in them (see [`svg_document`]): 0
     /// for the document itself.
@@ -265,8 +272,10 @@ impl Document {
             report_layout: false,
             #[cfg(feature = "inspect")]
             inspect: false,
+            #[cfg(feature = "encrypt")]
             encryption: None,
             initial_view: None,
+            #[cfg(feature = "sign")]
             signature: None,
             svg_depth: 0,
             nesting: frames::Nesting::default(),
@@ -313,8 +322,9 @@ impl Document {
 
     /// Signs the PDF digitally (`PAdES`). The time of signing is the creation date (see
     /// [`Document::created`]) unless the signature gives its own. An encrypted PDF (see
-    /// [`Document::encrypt`]) is signed with its file key: the signature's incremental update is
-    /// encrypted as the rest of the file is.
+    /// `Document::encrypt`, with the feature `encrypt`) is signed with its file key: the
+    /// signature's incremental update is encrypted as the rest of the file is.
+    #[cfg(feature = "sign")]
     #[must_use]
     pub fn sign(mut self, signature: Signature) -> Self {
         self.signature = Some(signature);
@@ -382,6 +392,7 @@ impl Document {
     ///         .permissions([Permission::Print]),
     /// );
     /// ```
+    #[cfg(feature = "encrypt")]
     #[must_use]
     pub fn encrypt(mut self, encryption: Encryption) -> Self {
         self.encryption = Some(encryption);
@@ -485,6 +496,7 @@ impl Document {
     }
 
     /// The standard that forbids encrypting the document, if it is encrypted.
+    #[cfg(feature = "encrypt")]
     fn encryption_problem(&self) -> Option<PdfError> {
         self.encryption.as_ref()?;
         let (standard, problems) = if let Some(conformance) = self.conformance {
@@ -637,12 +649,12 @@ pub struct Output {
     pub pages: usize,
     pub diagnostics: Vec<Diagnostic>,
     pub timings: Timings,
-    /// Whether the PDF is encrypted: by [`Document::encrypt`], or as the PDF [`Sign`] signed
-    /// was.
+    /// Whether the PDF is encrypted: by `Document::encrypt`, or as the PDF `Sign` signed was.
+    /// Always `false` without the feature `encrypt`.
     pub encrypted: bool,
     /// Whether the PDF has fields of an interactive form to fill in, signature fields aside: for
     /// a render, whether [`Document::forms`] made fields of form controls (`false` for a
-    /// document without any, also with `forms(true)`); for [`Sign`], whether the PDF given has
+    /// document without any, also with `forms(true)`); for `Sign`, whether the PDF given has
     /// such fields.
     pub forms: bool,
     /// Where the elements with an `id` ended up, if the document asked for it with
@@ -993,6 +1005,7 @@ impl Engine {
 
 impl Inner {
     fn render(&self, input: &Document) -> Result<Output, Failure> {
+        #[cfg(feature = "encrypt")]
         if let Some(error) = input.encryption_problem() {
             return Err(Error::Pdf(error).into());
         }
@@ -1270,13 +1283,16 @@ impl Inner {
             document: document.clone(),
             pages: pages.clone(),
         });
+        #[cfg_attr(not(feature = "sign"), allow(unused_mut))]
         let mut controls = if input.forms {
             forms::controls(&document, &styled, conformance.is_none())
         } else {
             forms::Controls::default()
         };
         // A signature visible in the box of an element shows what the element's content paints.
+        #[cfg(feature = "sign")]
         let placement = input.signature.as_ref().and_then(Signature::placement);
+        #[cfg(feature = "sign")]
         let signature_node = match placement {
             Some(Placement::Element(id)) => {
                 let Some(node) = forms::element_by_id(&document, id) else {
@@ -1292,6 +1308,8 @@ impl Inner {
             }
             _ => None,
         };
+        #[cfg(not(feature = "sign"))]
+        let signature_node = None;
         let layer_warnings = layer_warnings(&styled, conformance, input.accessible);
         // The fields of a form are made of the widgets that painting finds, and of the document
         // and its styles, which are then kept until after painting; otherwise they go now.
@@ -1358,6 +1376,7 @@ impl Inner {
             }
         }
         let mut signature_problem = None;
+        #[cfg_attr(not(feature = "sign"), allow(unused_mut))]
         let mut fields = match kept {
             Some((document, styled)) => {
                 let (signature_widgets, widgets): (Vec<_>, Vec<_>) = widgets
@@ -1401,6 +1420,7 @@ impl Inner {
         let page_count = pages.len();
         drop(pages);
         drop(pages_held);
+        #[cfg(feature = "sign")]
         if let Some(&Placement::Area {
             page,
             x,
@@ -1471,6 +1491,7 @@ impl Inner {
             structure,
             accessible: input.accessible,
             images: self.images.clone(),
+            #[cfg(feature = "encrypt")]
             encryption: input.encryption.clone(),
             fields,
             image_quality: input.image_quality,
@@ -1502,13 +1523,18 @@ impl Inner {
                 format!("image `{}` could not be decoded and is left out", short(url)),
             ));
         }
+        #[cfg_attr(not(feature = "sign"), allow(unused_mut))]
         let mut pdf = written.pdf;
+        #[cfg(feature = "sign")]
         if let Some(signature) = &input.signature {
             let time = metadata.created.unwrap_or_else(Date::now);
+            #[cfg(feature = "encrypt")]
             let signed = match &input.encryption {
                 Some(encryption) => fagus_pdf::sign::sign_encrypted(&pdf, signature, time, encryption),
                 None => fagus_pdf::sign::sign(&pdf, signature, time),
             };
+            #[cfg(not(feature = "encrypt"))]
+            let signed = fagus_pdf::sign::sign(&pdf, signature, time);
             pdf = match signed {
                 Ok(signed) => signed,
                 Err(error) => {
@@ -1526,7 +1552,10 @@ impl Inner {
             pages: page_count,
             diagnostics,
             timings,
+            #[cfg(feature = "encrypt")]
             encrypted: input.encryption.is_some(),
+            #[cfg(not(feature = "encrypt"))]
+            encrypted: false,
             forms,
             layout,
             #[cfg(feature = "inspect")]
@@ -3376,6 +3405,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sign")]
     fn signs_documents() {
         let p12 = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),

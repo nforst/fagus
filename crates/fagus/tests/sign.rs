@@ -8,7 +8,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use fagus::{Certification, Date, Document, Encryption, Engine, Error, Limits, PdfError, Sign, Signature};
+#[cfg(feature = "encrypt")]
+use fagus::Encryption;
+use fagus::{Certification, Date, Document, Engine, Error, Limits, PdfError, Sign, Signature};
 
 const CREATED: Date = Date::new(2026, 11, 29, 12, 0, 0);
 const PASSWORD: &str = "fagus-test-only";
@@ -962,6 +964,7 @@ fn reads_objects_a_newer_update_freed_as_gone() {
 }
 
 #[test]
+#[cfg(feature = "encrypt")]
 fn signs_encrypted_pdfs_with_one_of_their_passwords() {
     let encryption = Encryption::new().user_password("öffnen").owner_password("ändern");
     let pdf = render(invoice().encrypt(encryption.clone()));
@@ -984,6 +987,7 @@ fn signs_encrypted_pdfs_with_one_of_their_passwords() {
 }
 
 #[test]
+#[cfg(feature = "encrypt")]
 fn respects_the_permissions_of_encrypted_pdfs() {
     use fagus::Permission;
     let sign_with = |pdf: &[u8], encryption: Encryption| {
