@@ -351,6 +351,76 @@ pub(crate) fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .rposition(|window| window == needle)
 }
 
+/// The bytes of a literal string, between its parentheses (ISO 32000-2, §7.3.4.2).
+#[cfg(any(feature = "sign", feature = "encrypt"))]
+pub(crate) fn literal(string: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(string.len());
+    let mut position = 0;
+    while let Some(&byte) = string.get(position) {
+        position += 1;
+        match byte {
+            b'\\' => {
+                let Some(&escaped) = string.get(position) else {
+                    break;
+                };
+                position += 1;
+                match escaped {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'0'..=b'7' => {
+                        let mut value = u32::from(escaped - b'0');
+                        for _ in 0..2 {
+                            match string.get(position) {
+                                Some(&digit @ b'0'..=b'7') => {
+                                    value = value * 8 + u32::from(digit - b'0');
+                                    position += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        // High-order overflow is ignored.
+                        out.push(value as u8);
+                    }
+                    // A backslash at the end of a line continues the string on the next.
+                    b'\r' => {
+                        if string.get(position) == Some(&b'\n') {
+                            position += 1;
+                        }
+                    }
+                    b'\n' => {}
+                    other => out.push(other),
+                }
+            }
+            // An end of line in the string is a line feed, however it is written.
+            b'\r' => {
+                if string.get(position) == Some(&b'\n') {
+                    position += 1;
+                }
+                out.push(b'\n');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The bytes of a hexadecimal string, between its angle brackets; a missing last digit is 0.
+#[cfg(any(feature = "sign", feature = "encrypt"))]
+pub(crate) fn unhex(string: &[u8]) -> Vec<u8> {
+    let digits: Vec<u8> = string
+        .iter()
+        .filter_map(|&byte| (byte as char).to_digit(16))
+        .map(|digit| digit as u8)
+        .collect();
+    digits
+        .chunks(2)
+        .map(|pair| pair[0] << 4 | pair.get(1).copied().unwrap_or(0))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +440,16 @@ mod tests {
     fn finds_keywords_outside_strings_and_names() {
         let pdf = b"<</T(endobj)/endobj 1/H<656e646f626a>>> %endobj\nendobj";
         assert_eq!(keyword(pdf, 0, b"endobj"), Some(pdf.len() - 6));
+    }
+
+    #[test]
+    #[cfg(any(feature = "sign", feature = "encrypt"))]
+    fn reads_literal_strings() {
+        assert_eq!(literal(b"a\\(b\\)c\\\\"), b"a(b)c\\");
+        assert_eq!(literal(b"\\n\\r\\t\\b\\f"), b"\n\r\t\x08\x0c");
+        assert_eq!(literal(b"\\101\\0612\\7"), b"A12\x07");
+        assert_eq!(literal(b"line\\\r\nnext\r\nend\rx"), b"linenext\nend\nx");
+        assert_eq!(literal(b"\\q"), b"q");
+        assert_eq!(unhex(b"48 65 6c6C 7"), b"Hell\x70");
     }
 }

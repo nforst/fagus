@@ -32,10 +32,28 @@ with the current release. Its code has no `unsafe`.
 | Feature | Default | Effect |
 |---|---|---|
 | `parallel` | on | Compresses the page contents on rayon's global thread pool while later pages are drawn |
+| `sign` | on | Digital signatures: `Signature` and the types around it, `Document::sign`, `Sign` and `fagus::sign` |
+| `encrypt` | on | Password protection: `Encryption`, `Permission` and `Document::encrypt` |
 
-Without it (`default-features = false`), each document is written on one thread. With it,
-`RAYON_NUM_THREADS` or your own `rayon::ThreadPoolBuilder::build_global()` sets the size of the
-pool; the `fagus` binary uses two threads.
+Without `parallel`, each document is written on one thread. With it, `RAYON_NUM_THREADS` or your
+own `rayon::ThreadPoolBuilder::build_global()` sets the size of the pool; the `fagus` binary uses
+two threads.
+
+`sign` and `encrypt` bring the cryptography (RSA, ECDSA, CMS, X.509, PKCS#12, AES and SHA-2),
+which a program that neither signs nor encrypts can leave out. Without `sign`, what signs is not
+there; without `encrypt`, what encrypts is not, and `Output::encrypted` is always `false`. Signing
+an encrypted PDF needs both: with `sign` alone, `Sign` has no `encryption` and refuses an
+encrypted PDF. Merging works the same either way. `default-features = false` turns all three
+off, so name those you want:
+
+```toml
+[dependencies]
+fagus = { git = "https://github.com/nforst/fagus", tag = "v1.6.0", default-features = false, features = ["sign", "encrypt"] }
+```
+
+The cryptography is required with the versions Fagus was tested with or newer compatible ones,
+so your `Cargo.lock` may take a newer patch release; the binaries of a release are built from
+the versions in Fagus' own `Cargo.lock`.
 
 ## The engine
 
@@ -97,9 +115,9 @@ document can be rendered with variations.
 | `factur_x_description(impl Into<String>)` | The description of the attached invoice XML (default "Factur-X/ZUGFeRD invoice"), before or after `factur_x` |
 | `created(Date)` | The creation date (default: now), for reproducible output |
 | `report_layout(bool)` | Whether `Output::layout` reports where the elements with an `id` ended up (default `false`) |
-| `encrypt(Encryption)` | Protects the PDF with passwords (AES-256) |
+| `encrypt(Encryption)` | Protects the PDF with passwords (AES-256); feature `encrypt` |
 | `initial_view(InitialView)` | How a viewer shows the PDF when it opens it ([pdf.md](pdf.md#choose-how-the-pdf-opens)) |
-| `sign(Signature)` | Signs the PDF digitally (PAdES), see below |
+| `sign(Signature)` | Signs the PDF digitally (PAdES), see below; feature `sign` |
 | `limits(Limits)` | The memory budget and time limit of this document, in place of the engine's |
 
 What these options do to the PDF is described in [pdf.md](pdf.md), how resources are found in
@@ -118,7 +136,7 @@ The types they take:
   public to read.
 - `FacturXProfile`: `Minimum`, `BasicWl`, `Basic`, `En16931`, `Extended`, `XRechnung`.
   `FacturXProfile::detect(&xml)` reads the profile an XML declares.
-- `Encryption::new()` with `user_password(…)`, `owner_password(…)` and
+- `Encryption::new()` (feature `encrypt`) with `user_password(…)`, `owner_password(…)` and
   `permissions([Permission::Print, …])` (everything unless given), and at least one of the
   passwords; `Permission` is `Print`, `PrintLowQuality`, `Modify`, `Copy`, `Annotate`,
   `FillForms` or `Assemble`, with `from_name("fill-forms")` and `name()`. Its `Debug` hides the
@@ -136,7 +154,7 @@ The types they take:
   `Date::new(2026, 11, 1, 8, 0, 0)` (a `const fn`), `Date::now()` and
   `Date::from_unix(seconds)` make one; convert a local time to UTC before.
 
-- `Signature`: a digital signature ([pdf.md](pdf.md#sign-the-pdf)).
+- `Signature` (feature `sign`): a digital signature ([pdf.md](pdf.md#sign-the-pdf)).
   `Signature::pkcs12(&data, password)` reads the key and certificates of a PKCS#12 file;
   `Signature::with_signer(certificates, signer)` signs with a key outside, where `certificates`
   are DER or PEM (the signer's first) and `signer` implements the trait `Signer`, which closures
@@ -389,7 +407,8 @@ ones, and where it cannot keep their tags whole. What the merged PDF keeps and w
 `Sign` signs a finished PDF, made by Fagus earlier or by any other program, on the calling thread,
 without an engine. The PDF is signed as it is, as an incremental update, so that it stays byte
 for byte the start of the signed one. `fagus::sign` signs with a signature; the builder takes the
-passwords of an encrypted PDF, the time and the limits:
+passwords of an encrypted PDF, the time and the limits. Both need the feature `sign`, the
+passwords the feature `encrypt` as well ([Features](#features)):
 
 ```rust
 use fagus::{Encryption, Sign, Signature};

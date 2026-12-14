@@ -71,6 +71,11 @@ and structs such as `Attachment` and `Date` are made with their constructors
 (`Attachment::new`, `Date::new`), not with struct literals. `Severity` is the exception: its
 three values stay within a major release. The list is in [Rust library](rust.md#stability).
 
+The features `sign` and `encrypt` came with 1.6.0, on by default ([Rust library](rust.md#features)).
+A program that turns the default features off (`default-features = false`) and signs or encrypts
+names them since then: `features = ["sign", "encrypt"]`. This is an exception to the rule that
+only a major release breaks the API, made since the fix is one line in `Cargo.toml`.
+
 ## What may change in any release
 
 The output. Fagus prints as Chrome does, and every release gets closer:

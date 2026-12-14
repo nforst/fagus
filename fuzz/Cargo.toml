@@ -16,8 +16,9 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4.13"
 arbitrary = { version = "1.5.0", features = ["derive"] }
-# Without `parallel`: one thread writes the PDF, which keeps runs reproducible.
-fagus = { path = "../crates/fagus", default-features = false }
+# Without `parallel`: one thread writes the PDF, which keeps runs reproducible. With `sign` and
+# `encrypt`, which the targets `sign`, `pdf`, `merge` and `worker` use.
+fagus = { path = "../crates/fagus", default-features = false, features = ["sign", "encrypt"] }
 fagus-css = { path = "../crates/fagus-css" }
 # For the invariants target. It turns on `inspect` of fagus, for every target: features add up.
 fagus-invariants = { path = "../crates/fagus-invariants" }

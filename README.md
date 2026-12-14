@@ -307,7 +307,9 @@ std::fs::write("invoice.pdf", output.pdf)?;
 `engine.add_system_fonts()` and `engine.set_locale(...)` match the `systemFonts` and `locale`
 options of the packages. The Cargo feature `parallel` (on by default) brings the compression
 threads: built without it (`--no-default-features`), Fagus writes each document on one thread,
-and the Rust library compresses on rayon's global pool. The
+and the Rust library compresses on rayon's global pool. The features `sign` and `encrypt` (on by
+default) bring signing and password protection with their cryptography; a program that needs
+neither can leave them out ([features](https://fagus.niklasforst.de/docs/rust#features)). The
 [command line](https://fagus.niklasforst.de/docs/cli) and the
 [Rust library](https://fagus.niklasforst.de/docs/rust) have pages of their own.
 

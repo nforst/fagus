@@ -44,22 +44,31 @@ libm.workspace = true
 # Compresses the object streams side by side; krilla compresses pages with it.
 rayon = { workspace = true, optional = true }
 thiserror.workspace = true
-aes.workspace = true
-cbc.workspace = true
-sha2.workspace = true
-sha1.workspace = true
-getrandom.workspace = true
-stringprep.workspace = true
-unicode-normalization.workspace = true
-cms.workspace = true
-x509-cert.workspace = true
-der.workspace = true
-rsa.workspace = true
-p256.workspace = true
-p12-keystore.workspace = true
+# The cryptography of the features `sign` and `encrypt`.
+aes = { workspace = true, optional = true }
+cbc = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+stringprep = { workspace = true, optional = true }
+unicode-normalization = { workspace = true, optional = true }
+cms = { workspace = true, optional = true }
+x509-cert = { workspace = true, optional = true }
+der = { workspace = true, optional = true }
+rsa = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+p12-keystore = { workspace = true, optional = true }
 
 [features]
-default = ["parallel"]
+default = ["parallel", "sign", "encrypt"]
 # Compresses page contents, images and object streams on a pool of threads, one per processor
 # (`RAYON_NUM_THREADS` sets how many). Without it, a document is written on one thread.
 parallel = ["dep:rayon", "krilla/rayon"]
+# Digital signatures (module `sign`). Signing an encrypted PDF needs `encrypt` as well.
+sign = ["dep:cms", "dep:x509-cert", "dep:der", "dep:rsa", "dep:p256", "dep:p12-keystore", "dep:sha1", "dep:sha2"]
+# Password protection (`Encryption`, `Options::encryption`).
+encrypt = ["dep:aes", "dep:cbc", "dep:getrandom", "dep:stringprep", "dep:unicode-normalization", "dep:sha2"]
+
+[dev-dependencies]
+# The tests of lossy.rs compare the JPEGs they write by their SHA-256.
+sha2.workspace = true

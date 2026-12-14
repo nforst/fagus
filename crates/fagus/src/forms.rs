@@ -412,6 +412,7 @@ fn button_description(data: &ElementData, caption: Option<&str>) -> Option<Strin
 }
 
 /// The first element of `document` with the `id`, as `getElementById` finds it.
+#[cfg(feature = "sign")]
 pub(crate) fn element_by_id(document: &Document, id: &str) -> Option<NodeId> {
     let root = document.document_element()?;
     std::iter::once(root)

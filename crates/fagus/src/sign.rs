@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use fagus_pdf::sign::Signature;
 
-use crate::{Date, Encryption, Error, Failure, Limits, Output, Timings};
+#[cfg(feature = "encrypt")]
+use crate::Encryption;
+use crate::{Date, Error, Failure, Limits, Output, Timings};
 
 /// A finished PDF to sign, made by Fagus earlier or by any other program: it is signed as it is,
 /// as an incremental update, so that the PDF given stays byte for byte the start of the signed
@@ -25,13 +27,15 @@ use crate::{Date, Encryption, Error, Failure, Limits, Output, Timings};
 /// certified to allow no changes is refused, as is a certification ([`Signature::certify`]) of a
 /// PDF signed already. A visible signature shows in an area of a page
 /// ([`Signature::visible_at`]); [`Signature::visible_on`] is refused, as there is no HTML to find
-/// the element in. An encrypted PDF needs one of its passwords ([`Sign::encryption`]), the owner
-/// password if its permissions forbid adding form fields. A PDF/A stays the PDF/A it was, and a
-/// PDF/UA stays PDF/UA: a visible signature of a tagged PDF is tagged.
+/// the element in. An encrypted PDF needs one of its passwords (`Sign::encryption`, with the
+/// feature `encrypt`), the owner password if its permissions forbid adding form fields; without
+/// the feature, it is refused. A PDF/A stays the PDF/A it was, and a PDF/UA stays PDF/UA: a
+/// visible signature of a tagged PDF is tagged.
 #[derive(Clone)]
 pub struct Sign {
     pdf: Arc<Vec<u8>>,
     signature: Signature,
+    #[cfg(feature = "encrypt")]
     encryption: Option<Encryption>,
     time: Option<Date>,
     limits: Option<Limits>,
@@ -40,11 +44,15 @@ pub struct Sign {
 impl std::fmt::Debug for Sign {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The size of the PDF, not its bytes; the signature without its key.
+        #[cfg(feature = "encrypt")]
+        let encrypted = self.encryption.is_some();
+        #[cfg(not(feature = "encrypt"))]
+        let encrypted = false;
         formatter
             .debug_struct("Sign")
             .field("pdf", &format!("{} bytes", self.pdf.len()))
             .field("signature", &self.signature)
-            .field("encrypted", &self.encryption.is_some())
+            .field("encrypted", &encrypted)
             .field("time", &self.time)
             .field("limits", &self.limits)
             .finish()
@@ -57,6 +65,7 @@ impl Sign {
         Self {
             pdf: pdf.into(),
             signature,
+            #[cfg(feature = "encrypt")]
             encryption: None,
             time: None,
             limits: None,
@@ -64,6 +73,7 @@ impl Sign {
     }
 
     /// The passwords of an encrypted PDF: its user or its owner password, either opens it.
+    #[cfg(feature = "encrypt")]
     #[must_use]
     pub fn encryption(mut self, encryption: Encryption) -> Self {
         self.encryption = Some(encryption);
@@ -97,7 +107,13 @@ impl Sign {
         let budget = fagus_dom::budget::Budget::new(limits.memory_budget(), limits.time_limit(), start);
         let signed = std::panic::catch_unwind(AssertUnwindSafe(|| {
             fagus_dom::budget::run(budget, || {
-                fagus_pdf::sign::sign_existing(&self.pdf, &self.signature, time, self.encryption.as_ref())
+                fagus_pdf::sign::sign_existing(
+                    &self.pdf,
+                    &self.signature,
+                    time,
+                    #[cfg(feature = "encrypt")]
+                    self.encryption.as_ref(),
+                )
             })
         }))
         .map_err(|panic| {

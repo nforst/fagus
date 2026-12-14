@@ -1657,9 +1657,9 @@ impl<'a> File<'a> {
     /// A text string of object `number`, decrypted where the PDF is encrypted.
     fn text(&self, number: u32, value: &str) -> String {
         let bytes = if value.starts_with('(') && value.ends_with(')') && value.len() >= 2 {
-            encrypt::literal(&value.as_bytes()[1..value.len() - 1])
+            parse::literal(&value.as_bytes()[1..value.len() - 1])
         } else if value.starts_with('<') && value.ends_with('>') {
-            encrypt::unhex(value.trim_matches(['<', '>']).as_bytes())
+            parse::unhex(value.trim_matches(['<', '>']).as_bytes())
         } else {
             return String::new();
         };
