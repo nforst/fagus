@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+
+- Rust: the crate `fagus` asks for the versions of its cryptography (`aes`, `cbc`, `sha1`, `sha2`, `der`, `rsa`, `p256`, `x509-cert` and `p12-keystore`) it was tested with or newer compatible ones, where it pinned them exactly, so that a program that uses it can take newer patch releases of them, as other crates it depends on may ask for. `cms` stays pinned while it is a release candidate. The binaries are built with the same versions as before, from `Cargo.lock` ([#25](https://github.com/nforst/fagus/issues/25)).
+
 ### Fixed
 
 - When merging tagged PDFs, table cells keep pointing to their own column headers even when another input uses the same header IDs.

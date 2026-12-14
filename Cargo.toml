@@ -94,23 +94,26 @@ wuff = "0.2.9"
 # Decompresses the embedded hyphenation dictionaries (wuff already uses it for WOFF2).
 brotli-decompressor = { version = "5.0.3", default-features = false }
 # Digital signatures (PAdES): CMS signed data with X.509 certificates, RSA and ECDSA P-256 keys,
-# read from PKCS#12 files.
+# read from PKCS#12 files. The cryptography, here and below, asks for the versions it was tested
+# with or newer compatible ones, so that a program that uses the library can take a newer patch
+# release. The binaries are built with `--locked`: Cargo.lock keeps their versions exact, and the
+# cryptography is updated there on purpose, not along with other dependencies. cms stays pinned
+# while it is a release candidate: RustCrypto breaks between those.
 cms = "=0.3.0-rc.2"
-x509-cert = { version = "=0.3.0", default-features = false, features = ["std", "pem"] }
-der = { version = "=0.8.3", features = ["std", "derive", "oid"] }
-rsa = { version = "=0.10.0", default-features = false, features = ["std", "encoding", "getrandom", "pkcs1v15"] }
-p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
-p12-keystore = "=0.4.1"
+x509-cert = { version = "0.3.0", default-features = false, features = ["std", "pem"] }
+der = { version = "0.8.3", features = ["std", "derive", "oid"] }
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "getrandom", "pkcs1v15"] }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+p12-keystore = "0.4.1"
 smallvec = "1.16.4"
 thiserror = "2.0.21"
-# Password protection (AES-256, the standard security handler of PDF 2.0). Pinned exactly: the
-# cryptography is updated on purpose, not along with other dependencies.
-aes = "=0.9.4"
-cbc = { version = "=0.2.1", features = ["alloc"] }
+# Password protection (AES-256, the standard security handler of PDF 2.0).
+aes = "0.9.4"
+cbc = { version = "0.2.1", features = ["alloc"] }
 # The hashes of encryption keys and of signed data.
-sha2 = "=0.11.1"
+sha2 = "0.11.1"
 # The identifiers of certificates in OCSP requests, which every responder understands with SHA-1.
-sha1 = "=0.11.0"
+sha1 = "0.11.0"
 # The salts, keys and initialization vectors of encryption; ahash already depends on it.
 getrandom = "0.3.4"
 # SASLprep (RFC 4013) of passwords: the tables of stringprep (RFC 3454) and NFKC.
