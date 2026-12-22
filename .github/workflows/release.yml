@@ -53,7 +53,7 @@ jobs:
           test "$(node -p "require('./node/package.json').version")" = "$VERSION" || { echo "node/package.json is not at version $VERSION"; exit 1; }
       # With the components of rust-toolchain.toml, so that rustup does not add them during the
       # build (which fails on some runner images).
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           targets: ${{ matrix.target }}
@@ -71,7 +71,7 @@ jobs:
       # the SBOM and the attestations as for the other targets. The rest of target/ stays there.
       - name: Build and run in FreeBSD
         if: matrix.freebsd
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
           release: ${{ matrix.freebsd }}
           prepare: |
@@ -159,7 +159,7 @@ jobs:
           grep -q "^version = \"$VERSION\"$" Cargo.toml || { echo "Cargo.toml is not at version $VERSION"; exit 1; }
           # The Node.js package is released with the same version (.github/workflows/npm.yml).
           test "$(node -p "require('./node/package.json').version")" = "$VERSION" || { echo "node/package.json is not at version $VERSION"; exit 1; }
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           targets: ${{ matrix.target }}
@@ -220,7 +220,7 @@ jobs:
         with:
           name: fagus-x86_64-unknown-freebsd
           path: dist
-      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
           release: '15'
           copyback: false
