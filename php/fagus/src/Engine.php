@@ -87,8 +87,9 @@ final class Engine
      * @param  ?string  $sansSerif  the family of `sans-serif`
      * @param  ?string  $serif  the family of `serif`
      * @param  ?string  $monospace  the family of `monospace`
-     * @param  float  $timeout  seconds to wait for each answer of the worker before it is stopped
-     *                          (not on Windows, where PHP cannot wait for a pipe with a time limit)
+     * @param  float  $timeout  seconds to wait for each answer of the worker, and for the worker to
+     *                          take more of a request, before it is stopped (not on Windows, where
+     *                          PHP cannot wait for a pipe with a time limit)
      * @param  bool  $systemFonts  whether the fonts installed on the system serve too, as in Chrome
      *                             (the output then depends on the machine)
      * @param  ?string  $locale  the language of the texts form controls show of their own (button labels,

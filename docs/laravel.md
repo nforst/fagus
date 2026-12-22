@@ -533,7 +533,7 @@ This writes `config/fagus.php`. Every key, with its environment variable and def
 | `root` | – | `null` | A larger directory that contains `base_directory`, for documents whose URLs lead out of it (`../fonts/…`). URLs that start with `/` resolve against it. |
 | `tagged` | – | `true` | Whether PDFs are tagged with the logical structure that screen readers read. Single documents can say otherwise with `tagged()` or ask for PDF/UA with `accessible()`. |
 | `image_quality` | – | `null` | The quality (1 to 100) of the JPEGs that opaque images are written as, which makes PDFs with photos much smaller; `80` is a good value. `null` compresses all images without loss. Single documents can say otherwise with `imageQuality()` ([pdf.md](pdf.md#make-photos-smaller)). |
-| `timeout` | – | `60` | Seconds to wait for each answer of the worker before it is stopped. Not on Windows, where PHP cannot wait for a pipe with a time limit. |
+| `timeout` | – | `60` | Seconds to wait for each answer of the worker, and for the worker to take a request, before it is stopped. Not on Windows, where PHP cannot wait for a pipe with a time limit. |
 | `max_documents` | `FAGUS_MAX_DOCUMENTS` | `null` | The documents a worker process renders before it is replaced with a new one. No limit if `null` ([deployment.md](deployment.md#restart-workers)). |
 | `max_memory` | `FAGUS_MAX_MEMORY` | `null` | Megabytes of resident memory: a worker process that has more after a document is replaced with a new one (Linux, macOS and FreeBSD). No limit if `null`. |
 | `memory_budget` | `FAGUS_MEMORY_BUDGET` | `null` | Megabytes one document may take, all its parts together; one that needs more throws a `RenderException` (`limit.memory`). 2048 if `null`, none if `0` ([php.md](php.md#limits)). |

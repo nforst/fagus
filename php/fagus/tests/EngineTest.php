@@ -17,7 +17,7 @@ use PHPUnit\Framework\TestCase;
 
 /**
  * The engine against a stand-in for the worker ({@see FakeWorker}), for what the real binary
- * cannot be made to do: speak another protocol, be of another release, report its memory.
+ * cannot be made to do: speak another protocol, be of another release, report its memory, stop reading.
  */
 final class EngineTest extends TestCase
 {
@@ -290,6 +290,51 @@ final class EngineTest extends TestCase
         }
         $after = FakeWorker::parse(Document::html('<p>x</p>')->render($engine)->bytes());
         $this->assertSame([$before[0], 2], $after);
+    }
+
+    #[Test]
+    public function it_stops_a_worker_that_does_not_take_the_document_in_time(): void
+    {
+        // A worker that greets and then does not read; the document is larger than the pipe holds.
+        $engine = new Engine($this->binaries[] = FakeWorker::create(version: Release::VERSION, pause: 30.0), timeout: 0.5);
+        $engine->version();
+        $start = microtime(true);
+
+        try {
+            Document::html(str_repeat('<p>x</p>', 131_072))->render($engine);
+            $this->fail('No timeout.');
+        } catch (EngineException $exception) {
+            $this->assertStringStartsWith('The fagus worker did not answer within 0.5 seconds and was stopped.', $exception->getMessage());
+        }
+        $this->assertLessThan(2.0, microtime(true) - $start);
+    }
+
+    #[Test]
+    public function it_sends_a_large_document_to_a_worker_that_reads_slowly(): void
+    {
+        // Each 256 KB of the document waits less than the timeout, all 2 MB together longer.
+        $engine = new Engine($this->binaries[] = FakeWorker::create(version: Release::VERSION, pause: 0.1), timeout: 0.5);
+        $start = microtime(true);
+
+        $pdf = Document::html(str_repeat('<p>x</p>', 262_144))->render($engine);
+
+        $this->assertSame(1, FakeWorker::parse($pdf->bytes())[1]);
+        $this->assertGreaterThan(0.5, microtime(true) - $start);
+    }
+
+    #[Test]
+    public function it_reports_a_worker_that_ended_before_it_took_the_document(): void
+    {
+        $engine = new Engine($this->binaries[] = FakeWorker::create(version: Release::VERSION, quit: true), timeout: 5.0);
+        $start = microtime(true);
+
+        try {
+            Document::html(str_repeat('<p>x</p>', 131_072))->render($engine);
+            $this->fail('No exception from a worker that ended.');
+        } catch (EngineException $exception) {
+            $this->assertStringStartsWith('The fagus worker stopped.', $exception->getMessage());
+        }
+        $this->assertLessThan(2.0, microtime(true) - $start, 'at once rather than after the timeout');
     }
 
     /**

@@ -28,7 +28,14 @@ final class Channel
         private $input,
         private $output,
         private readonly float $timeout,
-    ) {}
+    ) {
+        // A blocking write into a full pipe waits for as long as the worker does not read, and
+        // nothing ends it: writes do not block, send() waits for the pipe with the timeout.
+        // Pipes cannot be selected on Windows; writes block there.
+        if (PHP_OS_FAMILY !== 'Windows') {
+            stream_set_blocking($this->output, false);
+        }
+    }
 
     /**
      * @param  array<string, mixed>  $header
@@ -83,10 +90,37 @@ final class Channel
     private function send(string $data): void
     {
         $length = strlen($data);
-        for ($offset = 0; $offset < $length; $offset += $written) {
+        $deadline = microtime(true) + $this->timeout;
+        for ($offset = 0; $offset < $length;) {
             $written = @fwrite($this->output, substr($data, $offset, self::CHUNK));
-            if ($written === false || $written === 0) {
+            if ($written === false) {
                 throw EngineException::stopped();
+            }
+            if ($written > 0) {
+                // The worker takes the request: the timeout starts again.
+                $offset += $written;
+                $deadline = microtime(true) + $this->timeout;
+
+                continue;
+            }
+            // A blocking pipe (Windows) wrote nothing: the worker is gone.
+            if (PHP_OS_FAMILY === 'Windows') {
+                throw EngineException::stopped();
+            }
+            // The pipe is full: the worker does not read. It is waited for until it can take more,
+            // or has ended (the next write fails), for no longer than the timeout.
+            $remaining = $deadline - microtime(true);
+            if ($remaining <= 0) {
+                throw EngineException::timedOut($this->timeout);
+            }
+            $read = null;
+            $write = [$this->output];
+            $except = null;
+            $seconds = (int) $remaining;
+            // False when a signal interrupts the wait: the loop writes again, the deadline holds. A
+            // short pause keeps a select that keeps failing from spinning until then.
+            if (@stream_select($read, $write, $except, $seconds, (int) (($remaining - $seconds) * 1_000_000)) === false) {
+                usleep(1000);
             }
         }
     }

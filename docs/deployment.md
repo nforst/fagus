@@ -298,7 +298,8 @@ Node.js running: a script or a job ends without `close()`, and the worker with i
 
 - The binary is `fagus.exe` for x64; Windows on ARM is not supported.
 - There is no timeout in PHP: PHP cannot wait for a pipe with a time limit on Windows, so the
-  engine waits for each answer as long as it takes. The Node.js package has one there too.
+  engine waits for each answer, and for the worker to take each request, as long as it takes.
+  The Node.js package has one there too.
 - A running binary is locked. Stop the processes that run it (queue workers, Octane) before
   `composer update` replaces it; otherwise the installer reports that it could not write the
   binary.
@@ -426,8 +427,10 @@ under PHP-FPM, set the variable in the pool (`env[RAYON_NUM_THREADS] = 1`).
 
 ## Timeouts
 
-The engine waits up to `timeout` seconds (60 by default) for each answer of the worker. A worker
-that does not answer in time is stopped, and the engine throws:
+The engine waits up to `timeout` seconds (60 by default) for each answer of the worker, and as
+long for the worker to read more of a request it sends (a document, a font, an answer to a
+question of the worker). A worker that does not answer or read in time is stopped, and the engine
+throws:
 
 ```text
 The fagus worker did not answer within 60 seconds and was stopped.
