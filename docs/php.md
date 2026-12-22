@@ -732,7 +732,7 @@ All arguments are optional and named as below.
 | `sansSerif` | `?string`, `null` | The family that `sans-serif` names. |
 | `serif` | `?string`, `null` | The family that `serif` names. |
 | `monospace` | `?string`, `null` | The family that `monospace` names. |
-| `timeout` | `float`, `60.0` | Seconds to wait for each answer of the worker. A worker that does not answer in time is stopped and an `EngineException` is thrown. Not on Windows, where PHP cannot wait for a pipe with a time limit. |
+| `timeout` | `float`, `60.0` | Seconds to wait for each answer of the worker, and for the worker to take a request the engine sends. A worker that does not answer or take the request in time is stopped and an `EngineException` is thrown. Not on Windows, where PHP cannot wait for a pipe with a time limit. |
 | `systemFonts` | `bool`, `false` | Whether the fonts installed on the machine serve too, as in Chrome. The output then depends on the machine. |
 | `locale` | `?string`, `null` | The language of the texts that form controls show of their own (button labels, date formats) and of the PDF where a document has no `lang`, such as `'de-DE'`. American English if `null`. |
 | `maxDocuments` | `?int`, `null` | The documents a worker renders before the engine replaces it with a new one, which takes 3 to 4 ms. No limit if `null`. See [deployment.md](deployment.md#restart-workers). |
@@ -756,7 +756,9 @@ Fonts, generic families and system fonts are described in [fonts.md](fonts.md).
 
 `timeout` and `timeLimit` both bound time, in two ways:
 
-- `timeout` is how long the engine waits for each answer of the worker. When it runs out, the
+- `timeout` is how long the engine waits for each answer of the worker, and for the worker to
+  take a request: a document, a font or an answer to the worker's question is sent through a
+  pipe, and the wait starts again whenever the worker reads more of it. When it runs out, the
   engine stops the worker process (it may be stuck) and throws an `EngineException`; the next
   document starts a new worker. A document that asks for many resources through a `resolver()`
   or `resolveMany()` gets the whole `timeout` for each answer. It does not apply on Windows.
@@ -1048,7 +1050,7 @@ try {
 |---|---|
 | `FagusException` | Base class. Thrown itself by `Pdf::save()` when the file cannot be written, and by `Merge::addFile()` when the file cannot be read. |
 | `RenderException` | The document cannot be rendered (for example PDF/UA requirements that are not met), or has diagnostics in strict mode; or PDFs cannot be merged (one cannot be read, is encrypted, or lacks a page to take). `diagnostics(): list<Diagnostic>` returns the diagnostics strict mode refused, or those found before rendering failed (CSS that was ignored, resources that are missing), which often explain the failure. |
-| `EngineException` | The binary was not found or could not be started, a font directory does not exist, the worker did not answer within the timeout, it stopped, it speaks another protocol, it cannot encrypt (a binary older than `encrypt()`, which would have written the PDF without a password) or merge (a binary older than 1.2.0), or a font passed to `addFont()` cannot be read. When the worker has exited, the message ends with its exit code and what it wrote to its error output. |
+| `EngineException` | The binary was not found or could not be started, a font directory does not exist, the worker did not answer or take a request within the timeout, it stopped, it speaks another protocol, it cannot encrypt (a binary older than `encrypt()`, which would have written the PDF without a password) or merge (a binary older than 1.2.0), or a font passed to `addFont()` cannot be read. When the worker has exited, the message ends with its exit code and what it wrote to its error output. |
 | `InvalidArgumentException` | A value Fagus does not know, such as a PDF/A level passed to `pdfA()` as a string that is not one, `encrypt()` without a password, pages to merge that are no page numbers, or a merge without PDFs. |
 | `InstallException` | The binary could not be installed: a development version without binaries, an unsupported platform, a failed download, a checksum mismatch, or a directory that cannot be written. Thrown by `Installer`, `vendor/bin/fagus-install` and `php artisan fagus:install`; the Composer plugin turns it into a warning, or into an error with `FAGUS_INSTALL_STRICT` ([deployment.md](deployment.md#fail-the-build-without-the-binary)). |
 

@@ -67,8 +67,8 @@ return [
     'image_quality' => null,
 
     /*
-    | Seconds to wait for each answer of the worker before it is stopped. Not on Windows, where
-    | PHP cannot wait for a pipe with a time limit.
+    | Seconds to wait for each answer of the worker, and for the worker to take a request, before
+    | it is stopped. Not on Windows, where PHP cannot wait for a pipe with a time limit.
     */
     'timeout' => 60,
 

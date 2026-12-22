@@ -10,24 +10,28 @@ use RuntimeException;
  * A stand-in for `fagus worker`: it greets with the protocol and version it is given, answers
  * every document with a PDF that names its process and how many documents it has rendered, and
  * reports the memory it is given. It asks for the resources it is told to ask for, one by one
- * as a binary older than `askMany` does, and writes the answers into the PDF.
- * {@see self::create()} writes a binary that runs it.
+ * as a binary older than `askMany` does, and writes the answers into the PDF. It may read
+ * slowly, or end after its greeting. {@see self::create()} writes a binary that runs it.
  */
 final class FakeWorker
 {
+    /** Seconds to wait before each read. */
+    private static float $pause = 0.0;
+
     /**
      * Writes an executable that runs this worker with the given greeting and memory and returns
      * its path. `$memory` maps fields of the answers (`rss`, `maxRss`) to their values in bytes,
      * one per document of a process, the last one repeated. `$ask` are the URLs it asks for with
-     * `?` for each document that allows it.
+     * `?` for each document that allows it. `$pause` are the seconds it waits before each 256 KB
+     * it reads after its greeting; `$quit` ends it right after its greeting.
      *
      * @param  array<string, list<int>>  $memory
      * @param  list<string>  $ask
      */
-    public static function create(int $protocol = 1, string $version = '0.0.0', array $memory = [], array $ask = []): string
+    public static function create(int $protocol = 1, string $version = '0.0.0', array $memory = [], array $ask = [], float $pause = 0.0, bool $quit = false): string
     {
         $binary = sys_get_temp_dir().DIRECTORY_SEPARATOR.'fagus-fake-'.bin2hex(random_bytes(6));
-        $settings = escapeshellarg((string) json_encode(['protocol' => $protocol, 'version' => $version, 'memory' => (object) $memory, 'ask' => $ask]));
+        $settings = escapeshellarg((string) json_encode(['protocol' => $protocol, 'version' => $version, 'memory' => (object) $memory, 'ask' => $ask, 'pause' => $pause, 'quit' => $quit]));
         file_put_contents($binary, "#!/bin/sh\nexec ".escapeshellarg(PHP_BINARY).' '.escapeshellarg(__FILE__)." {$settings} \"\$@\"\n");
         chmod($binary, 0755);
 
@@ -70,13 +74,17 @@ final class FakeWorker
     }
 
     /**
-     * @param  array{protocol: int, version: string, memory: array<string, list<int>>, ask?: list<string>}  $settings
+     * @param  array{protocol: int, version: string, memory: array<string, list<int>>, ask?: list<string>, pause?: float, quit?: bool}  $settings
      */
     public static function serve(array $settings): void
     {
         $input = STDIN;
         $output = STDOUT;
         self::write($output, 'H', ['protocol' => $settings['protocol'], 'version' => $settings['version']]);
+        if ($settings['quit'] ?? false) {
+            return;
+        }
+        self::$pause = (float) ($settings['pause'] ?? 0.0);
         $documents = 0;
         while (($frame = self::read($input)) !== null) {
             [$kind, $header] = $frame;
@@ -125,11 +133,18 @@ final class FakeWorker
     {
         $data = '';
         while (strlen($data) < $length) {
-            $chunk = fread($stream, $length - strlen($data));
-            if ($chunk === false || $chunk === '') {
-                return null;
+            // A slow worker waits before each 256 KB it reads.
+            if (self::$pause > 0) {
+                usleep((int) (self::$pause * 1_000_000));
             }
-            $data .= $chunk;
+            $end = strlen($data) + min(262144, $length - strlen($data));
+            while (strlen($data) < $end) {
+                $chunk = fread($stream, $end - strlen($data));
+                if ($chunk === false || $chunk === '') {
+                    return null;
+                }
+                $data .= $chunk;
+            }
         }
 
         return $data;

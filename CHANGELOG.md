@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file. The format is b
 ### Fixed
 
 - When merging tagged PDFs, table cells keep pointing to their own column headers even when another input uses the same header IDs.
+- The PHP package waited without end for a worker that stayed alive but did not read, when it sent a request larger than the pipe holds (64 KB on Linux), such as a long table to a worker that was frozen: the write blocked, and `timeout` did not end it, nor did `max_execution_time` under FrankenPHP, so the request held its thread until the server was restarted. A smaller request, a worker that was slow and a worker that exited were not affected. Writes to the worker no longer block: the engine waits for the worker to take more of the request for at most `timeout`, which starts again whenever it does, and then stops the worker and throws the `EngineException` of a timeout, as it does for an answer that does not come. As before, there is no timeout on Windows, where PHP cannot wait for a pipe with a time limit ([#26](https://github.com/nforst/fagus/issues/26)).
 
 ## [1.5.1] - 2026-12-15
 
