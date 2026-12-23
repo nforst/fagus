@@ -98,14 +98,19 @@ pub(super) fn copy(
         ids: BTreeMap::new(),
         suffixes: HashMap::new(),
     };
-    let document = Node {
-        role: b"Document".to_vec(),
-        entries: Vec::new(),
-        id: None,
-        kids: parts.into_iter().map(Kid::Node).collect(),
-        kept: true,
-    };
-    let document = writer.write(document, root);
+    let document = writer.update.reserve();
+    let mut body = format!("<</Type/StructElem/S/Document/P {root} 0 R/K[");
+    let mut assigned = HashSet::new();
+    for mut part in parts {
+        let mut renamed = HashMap::new();
+        writer.assign_ids(&mut part, &mut assigned, &mut renamed);
+        renamed.retain(|old, new| old != new);
+        let part = writer.write(part, document, &renamed);
+        let _ = write!(body, "{part} 0 R ");
+    }
+    body.push_str("]>>");
+    fagus_dom::budget::charge(fagus_dom::budget::Kind::Resources, body.len() as u64);
+    writer.update.set(document, body.into_bytes());
 
     // The parent tree: for each page with marked content the elements of its MCIDs, then the
     // element of each link annotation.
@@ -292,27 +297,29 @@ impl Maps {
 
 /// A structure element to write: its type, its other entries (written), its ID, its kids, and
 /// whether some of its content in its PDF is kept.
-struct Node {
+struct Node<'a> {
     role: Vec<u8>,
     entries: Vec<(Vec<u8>, String)>,
     id: Option<Vec<u8>>,
-    kids: Vec<Kid>,
+    kids: Vec<Kid<'a>>,
+    attributes: Option<(&'a Pdf, Object<'a>)>,
+    row_span_limit: Option<usize>,
     kept: bool,
 }
 
 /// A kid of a structure element: marked content on a page of the merged PDF (by its index), a
 /// link annotation (by its number), or an element.
-enum Kid {
+enum Kid<'a> {
     Marked { page: usize, mcid: i64 },
     Annotation { page: usize, number: u32 },
-    Node(Node),
+    Node(Node<'a>),
 }
 
 /// A kid as copied: the kid if it stays, whether it had content in its PDF, whether some of
 /// that content is kept, and whether it is needed all the same (a heading, which stays empty, so
 /// that the headings keep their order of levels).
-struct Copied {
-    kid: Option<Kid>,
+struct Copied<'a> {
+    kid: Option<Kid<'a>>,
     content: bool,
     kept: bool,
     needed: bool,
@@ -338,7 +345,7 @@ struct Copier<'a, 'b> {
 impl<'a> Copier<'a, '_> {
     /// The `Part` of the merged PDF's `Document` with the tree of `root`, if any of its content
     /// is on the pages of the run.
-    fn part(&self, root: &Dict<'a>) -> Option<Node> {
+    fn part(&self, root: &Dict<'a>) -> Option<Node<'a>> {
         let mut visited = HashSet::new();
         let mut kids = Vec::new();
         let mut kept = false;
@@ -373,6 +380,8 @@ impl<'a> Copier<'a, '_> {
                 entries: Vec::new(),
                 id: None,
                 kids,
+                attributes: None,
+                row_span_limit: None,
                 kept: true,
             },
         };
@@ -405,7 +414,7 @@ impl<'a> Copier<'a, '_> {
         page: Option<usize>,
         depth: usize,
         visited: &mut HashSet<ObjRef>,
-    ) -> Copied {
+    ) -> Copied<'a> {
         let gone = Copied {
             kid: None,
             content: false,
@@ -494,6 +503,8 @@ impl<'a> Copier<'a, '_> {
                 .get::<hayro_syntax::object::String<'_>>(b"ID")
                 .map(|id| id.as_bytes().to_vec()),
             kids: Vec::new(),
+            attributes: None,
+            row_span_limit: None,
             kept: false,
         };
         let (mut content, mut kept, mut needed) = (false, false, false);
@@ -536,6 +547,9 @@ impl<'a> Copier<'a, '_> {
             };
             let mut written = String::new();
             objects::direct(&mut written, self.pdf, &value, objects::DEPTH);
+            if key == b"A" && written.contains("/Headers ") {
+                node.attributes = Some((self.pdf, value));
+            }
             node.entries.push((key.to_vec(), written));
         }
         if let Some(classes) = self.classes(&dict) {
@@ -556,8 +570,8 @@ impl<'a> Copier<'a, '_> {
     /// the first to the last with content on the pages of the run, and those before that a cell
     /// of them spans from, as rows of empty cells; the `RowSpan` of a cell that reaches past the
     /// last row kept is shortened. A head, body or foot without rows goes.
-    fn trim_table(&self, table: &mut Node) {
-        let is_section = |kid: &Kid| matches!(kid, Kid::Node(node) if matches!(self.stands_for(&node.role), b"THead" | b"TBody" | b"TFoot"));
+    fn trim_table(&self, table: &mut Node<'a>) {
+        let is_section = |kid: &Kid<'_>| matches!(kid, Kid::Node(node) if matches!(self.stands_for(&node.role), b"THead" | b"TBody" | b"TFoot"));
         if table.kids.iter().any(is_section) {
             for kid in &mut table.kids {
                 if let Kid::Node(section) = kid
@@ -581,8 +595,8 @@ impl<'a> Copier<'a, '_> {
     }
 
     /// The kids of a table or a part of it with the rows `trim_table` keeps.
-    fn trim_rows(&self, kids: Vec<Kid>) -> Vec<Kid> {
-        let is_row = |kid: &Kid| matches!(kid, Kid::Node(node) if self.stands_for(&node.role) == b"TR");
+    fn trim_rows(&self, kids: Vec<Kid<'a>>) -> Vec<Kid<'a>> {
+        let is_row = |kid: &Kid<'_>| matches!(kid, Kid::Node(node) if self.stands_for(&node.role) == b"TR");
         let rows: Vec<usize> = (0..kids.len()).filter(|&index| is_row(&kids[index])).collect();
         let kept: Vec<usize> = (0..rows.len())
             .filter(|&row| matches!(&kids[rows[row]], Kid::Node(node) if node.kept))
@@ -624,11 +638,7 @@ impl<'a> Copier<'a, '_> {
             if let Kid::Node(node) = &mut kid {
                 for cell in &mut node.kids {
                     let Kid::Node(cell) = cell else { continue };
-                    for (key, value) in &mut cell.entries {
-                        if key == b"A" {
-                            *value = clamp_row_span(value, left);
-                        }
-                    }
+                    cell.row_span_limit = Some(left);
                 }
             }
             out.push(kid);
@@ -665,7 +675,7 @@ impl<'a> Copier<'a, '_> {
 }
 
 /// The `RowSpan` of a cell, 1 if it has none.
-fn row_span(cell: &Node) -> usize {
+fn row_span(cell: &Node<'_>) -> usize {
     cell.entries
         .iter()
         .filter(|(key, _)| key == b"A")
@@ -733,12 +743,42 @@ struct Writer<'u, 'p> {
 }
 
 impl Writer<'_, '_> {
+    /// Assigns the output IDs before writing a part, including headers after their data cells.
+    fn assign_ids(
+        &mut self,
+        node: &mut Node<'_>,
+        assigned: &mut HashSet<Vec<u8>>,
+        renamed: &mut HashMap<Vec<u8>, Vec<u8>>,
+    ) {
+        if let Some(id) = &mut node.id {
+            let original = id.clone();
+            if assigned.contains(id) {
+                let count = self.suffixes.entry(original.clone()).or_insert(1);
+                loop {
+                    *count += 1;
+                    id.clone_from(&original);
+                    id.extend_from_slice(format!("-{count}").as_bytes());
+                    if !assigned.contains(id) {
+                        break;
+                    }
+                }
+            }
+            assigned.insert(id.clone());
+            renamed.entry(original).or_insert_with(|| id.clone());
+        }
+        for kid in &mut node.kids {
+            if let Kid::Node(node) = kid {
+                self.assign_ids(node, assigned, renamed);
+            }
+        }
+    }
+
     /// Writes `node` with the parent `parent`; returns its number. Marked content or a link that
     /// an element written before has already is left out of it: each belongs to one element.
-    fn write(&mut self, node: Node, parent: u32) -> u32 {
+    fn write(&mut self, node: Node<'_>, parent: u32, renamed: &HashMap<Vec<u8>, Vec<u8>>) -> u32 {
         fagus_dom::budget::check_time_now();
         let number = self.update.reserve();
-        let kids: Vec<Kid> = node
+        let kids: Vec<Kid<'_>> = node
             .kids
             .into_iter()
             .filter(|kid| match *kid {
@@ -771,26 +811,22 @@ impl Writer<'_, '_> {
         if let Some(page) = content_page {
             let _ = write!(body, "/Pg {} 0 R", self.pages[page]);
         }
-        for (key, value) in &node.entries {
-            objects::name(&mut body, key);
-            body.push(' ');
-            body.push_str(value);
-        }
-        if let Some(mut id) = node.id {
-            // Unique: a PDF taken twice has its IDs twice. Each ID counts on from the suffix it
-            // got last, so that many copies of one take no longer than as many IDs.
-            if self.ids.contains_key(&id) {
-                let base = id.clone();
-                let count = self.suffixes.entry(base.clone()).or_insert(1);
-                loop {
-                    *count += 1;
-                    id.clone_from(&base);
-                    id.extend_from_slice(format!("-{count}").as_bytes());
-                    if !self.ids.contains_key(&id) {
-                        break;
-                    }
+        for (key, mut value) in node.entries {
+            if key == b"A" {
+                if !renamed.is_empty()
+                    && let Some((pdf, attributes)) = &node.attributes
+                {
+                    objects::rewrite_table_headers(&mut value, pdf, attributes, renamed);
+                }
+                if let Some(left) = node.row_span_limit {
+                    value = clamp_row_span(&value, left);
                 }
             }
+            objects::name(&mut body, &key);
+            body.push(' ');
+            body.push_str(&value);
+        }
+        if let Some(id) = node.id {
             body.push_str("/ID");
             objects::string(&mut body, &id);
             self.ids.insert(id, number);
@@ -816,7 +852,7 @@ impl Writer<'_, '_> {
                     );
                 }
                 Kid::Node(kid) => {
-                    let kid = self.write(kid, number);
+                    let kid = self.write(kid, number, renamed);
                     let _ = write!(body, "{kid} 0 R ");
                 }
             }

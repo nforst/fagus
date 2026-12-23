@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+
+- When merging tagged PDFs, table cells keep pointing to their own column headers even when another input uses the same header IDs.
+
 ## [1.5.1] - 2026-12-15
 
 ### Fixed

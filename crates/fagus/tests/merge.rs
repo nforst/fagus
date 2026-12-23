@@ -1378,6 +1378,67 @@ fn one_page_tagged(
     handmade(&objects.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+#[test]
+fn remaps_table_header_references_to_their_own_part() {
+    for attributes in [
+        "<< /O /Table /Headers [(header)] >>",
+        "[<< /O /Table /Headers [(header)] >> 0]",
+    ] {
+        let source = one_page_tagged(
+            "8 0 R",
+            "",
+            "",
+            &[0, 1],
+            &[
+                "<< /Type /StructElem /S /Table /P 6 0 R /K [10 0 R 9 0 R] >>",
+                "<< /Type /StructElem /S /TR /P 8 0 R /K [11 0 R] >>",
+                "<< /Type /StructElem /S /TR /P 8 0 R /K [12 0 R] >>",
+                "<< /Type /StructElem /S /TH /P 9 0 R /Pg 3 0 R /ID (header) /K [0] >>",
+                &format!("<< /Type /StructElem /S /TD /P 10 0 R /Pg 3 0 R /A {attributes} /K [1] >>"),
+            ],
+            false,
+            true,
+        );
+        let pdf = merged(&Merge::new().add(source.clone()).add(source).keep_tags(true));
+        let document = Pdf::new(pdf).expect("a PDF hayro reads");
+        let cells: Vec<_> = document
+            .objects()
+            .into_iter()
+            .filter_map(Object::into_dict)
+            .filter(|dict| matches!(dict.get::<Name<'_>>(b"S").as_deref(), Some(b"TH" | b"TD")))
+            .collect();
+        assert_eq!(document.pages().len(), 2);
+        assert_eq!(cells.len(), 4);
+        for (page, expected_id) in document.pages().iter().zip([b"header".as_slice(), b"header-2"]) {
+            let cell = |role: &[u8]| {
+                cells
+                    .iter()
+                    .find(|dict| {
+                        dict.get_ref(b"Pg").map(Into::into) == page.raw().obj_id()
+                            && dict.get::<Name<'_>>(b"S").as_deref() == Some(role)
+                    })
+                    .expect("a cell of this role on the page")
+            };
+            let id = cell(b"TH")
+                .get::<hayro_syntax::object::String<'_>>(b"ID")
+                .expect("a header ID");
+            let table = match cell(b"TD").get::<Object<'_>>(b"A").expect("cell attributes") {
+                Object::Dict(table) => table,
+                Object::Array(array) => array.iter::<Dict<'_>>().next().expect("a table attribute"),
+                _ => panic!("expected cell attributes in a dictionary or array"),
+            };
+            let headers = table.get::<Array<'_>>(b"Headers").expect("header references");
+            let mut references = headers.iter::<hayro_syntax::object::String<'_>>();
+            assert_eq!(id.as_bytes(), expected_id);
+            assert_eq!(
+                references.next().expect("a header reference").as_bytes(),
+                id.as_bytes()
+            );
+            assert!(references.next().is_none());
+        }
+    }
+}
+
 /// The kids of the elements of type `role` in the structure tree of `pdf`: MCIDs as numbers,
 /// other kids as `-1`.
 fn kids_of_type(pdf: &[u8], role: &str) -> Vec<Vec<i64>> {
