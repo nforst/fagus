@@ -748,3 +748,81 @@ fn leaves_out_carry_over_rows_of_a_header_or_footer_that_does_not_repeat() {
     assert_eq!(pages_of(&document, &pages, "over"), Vec::<usize>::new());
     assert_eq!(pages_of(&document, &pages, "total"), [pages.len() - 1]);
 }
+
+/// A table of `rows` rows 22px tall, each with a line of 2px below it, where every row but the
+/// `free`th (from 1) avoids the break after it, on pages with room for eleven of them.
+fn ruled_table(rows: usize, free: usize, css: &str, parts: &str) -> String {
+    let rows: Vec<String> = (1..=rows)
+        .map(|row| {
+            let class = if row == free { "free" } else { "kept" };
+            format!("<tr class={class}><td class=c{row}>{row}</td></tr>")
+        })
+        .collect();
+    let rows = rows.concat();
+    format!(
+        "<style>@page {{ size: 400px 300px; margin: 20px }} body {{ margin: 0; font: 14px/20px Inter }}
+         table {{ border-collapse: collapse; width: 100% }} td, th {{ padding: 0; border-bottom: 2px solid }}
+         .kept {{ break-after: avoid }} {css}</style><table>{parts}<tbody>{rows}</tbody></table>"
+    )
+}
+
+#[test]
+fn takes_the_collapsed_borders_along_with_rows_that_move_to_the_next_page() {
+    // Issue #35: the table breaks after its only row that allows it, and the lines of the rows
+    // that had been placed below it go on to the next page with them.
+    for free in [6, 9] {
+        let (document, pages) = render_document(&ruled_table(16, free, "", ""));
+        assert_eq!(page_of(&document, &pages, &format!("c{free}")), Some(0));
+        assert_eq!(page_of(&document, &pages, &format!("c{}", free + 1)), Some(1));
+        assert_eq!(collapsed_lines(&pages[0]).len(), free);
+        // (The line above the first row of the next page is drawn there again.)
+        assert_eq!(collapsed_lines(&pages[1]).len(), 16 - free + 1);
+    }
+    // Nor do they stay below a repeated footer, which follows the rows left on the page (its top
+    // line lies on the bottom line of the last of them).
+    let parts = "<thead><tr><th>Head</th></tr></thead><tfoot><tr><th>Foot</th></tr></tfoot>";
+    let (document, pages) = render_document(&ruled_table(12, 4, "", parts));
+    assert_eq!(page_of(&document, &pages, "c5"), Some(1));
+    let mut lines = collapsed_lines(&pages[0]);
+    lines.dedup();
+    assert_eq!(lines.len(), 6);
+}
+
+#[test]
+fn takes_the_collapsed_borders_along_with_a_row_group_that_avoids_breaks_inside() {
+    let rows = |class: &str, count: usize| format!("<tr><td class={class}>r</td></tr>").repeat(count);
+    let (document, pages) = render_document(&format!(
+        "<style>@page {{ size: 400px 300px; margin: 20px }} body {{ margin: 0; font: 14px/20px Inter }}
+         table {{ border-collapse: collapse }} td {{ padding: 0; border-bottom: 2px solid }}
+         .whole {{ break-inside: avoid }}</style>
+         <table><tbody>{}</tbody><tbody class=whole>{}</tbody></table>",
+        rows("a", 5),
+        rows("b", 8)
+    ));
+    assert_eq!(page_of(&document, &pages, "b"), Some(1));
+    assert_eq!(collapsed_lines(&pages[0]).len(), 5);
+    assert_eq!(collapsed_lines(&pages[1]).len(), 9);
+}
+
+#[test]
+fn leaves_no_outlines_of_rows_that_move_to_the_next_page() {
+    fn outlines(fragment: &crate::Fragment) -> usize {
+        let own = matches!(&fragment.kind, crate::fragment::FragmentKind::Box { style, node: None, .. }
+            if style.outline_width > 0.0);
+        usize::from(own) + fragment.children.iter().map(outlines).sum::<usize>()
+    }
+    let css = "table { border-collapse: separate; border-spacing: 0 } tr { outline: 1px solid red }";
+    let (_, pages) = render_document(&ruled_table(16, 7, css, ""));
+    let count = |page: &Page| page.fragments.iter().map(outlines).sum::<usize>();
+    assert_eq!((count(&pages[0]), count(&pages[1])), (7, 9));
+}
+
+#[test]
+fn keeps_the_collapsed_borders_of_positioned_rows_apart_from_rows_that_moved() {
+    // The lines lie where they do in a table whose rows all stay: none counts as part of a
+    // positioned row that went on to the next page.
+    let css = "tr { position: relative; top: 3px }";
+    let (_, pages) = render_document(&ruled_table(16, 7, css, ""));
+    let (_, whole) = render_document(&ruled_table(7, 7, css, ""));
+    assert_eq!(collapsed_lines(&pages[0]), collapsed_lines(&whole[0]));
+}
