@@ -2894,9 +2894,22 @@ impl Layouter<'_> {
         // Whether the table ends right below its rows on this page (see below).
         let mut ends_below_rows = false;
         let mut index = if covered { body.len() } else { start };
-        // The rows placed whole on this page: their index in `body`, the number of children and
-        // `y` before them.
-        let mut placed_rows: Vec<(usize, usize, Au)> = Vec::new();
+        // The rows placed whole on this page, and what lies above each.
+        let mut placed_rows: Vec<RowStart> = Vec::new();
+        let row_start = |row: usize, children: &[Fragment], y: Au| RowStart {
+            row,
+            y,
+            children: children.len(),
+            placed: placed.borrow().len(),
+            cells: laid.placed_cells.borrow().len(),
+        };
+        // Takes the rows from `start` on off the page again: their cells, and that they were
+        // placed, which their collapsed borders and outlines go by.
+        let take_back = |start: RowStart, children: &mut Vec<Fragment>| {
+            children.truncate(start.children);
+            placed.borrow_mut().truncate(start.placed);
+            laid.placed_cells.borrow_mut().truncate(start.cells);
+        };
         while index < body.len() {
             // Rows joined by cells that span them stay on one page.
             let mut end = index;
@@ -3097,20 +3110,20 @@ impl Layouter<'_> {
                 let group_avoids = self.avoids_breaks_inside(self.tree.get(row_group).style.break_inside);
                 let group_start = placed_rows
                     .iter()
-                    .find(|&&(row, ..)| laid.grid.rows[body[row]].group == row_group)
+                    .find(|start| laid.grid.rows[body[start.row]].group == row_group)
                     .copied();
                 if group_avoids && !at_top {
                     match group_start {
-                        Some((_, _, before))
-                            if before == header_end && !space.at_top && caption_height == Au::ZERO =>
+                        Some(start)
+                            if start.y == header_end && !space.at_top && caption_height == Au::ZERO =>
                         {
                             return None;
                         }
-                        Some((row, count, before)) if before > header_end => {
-                            children.truncate(count);
-                            y = before;
+                        Some(start) if start.y > header_end => {
+                            take_back(start, &mut children);
+                            y = start.y;
                             next = Some(BreakToken::Table {
-                                row,
+                                row: start.row,
                                 cells: Vec::new(),
                                 offset: Au::ZERO,
                                 started: true,
@@ -3124,9 +3137,8 @@ impl Layouter<'_> {
                 }
                 // A group that starts the page has nowhere better to go: its rows break inside
                 // as others do, as in Chrome.
-                let group_at_top = group_start.is_some_and(|(_, _, before)| {
-                    before == header_end && space.at_top && caption_height == Au::ZERO
-                });
+                let group_at_top = group_start
+                    .is_some_and(|start| start.y == header_end && space.at_top && caption_height == Au::ZERO);
                 let avoids = avoids || (group_avoids && !at_top && !group_at_top);
                 // The last rows fit, but not the spacing and bottom border and padding below
                 // them, which go on to the next page (where no footer repeats).
@@ -3195,7 +3207,7 @@ impl Layouter<'_> {
                     && let Some(part) = split(y, None, at_top)
                 {
                     if part.next.is_none() {
-                        placed_rows.push((index, children.len(), y));
+                        placed_rows.push(row_start(index, &children, y));
                     }
                     self.place_part(&laid, group, &part, (y, Au::ZERO), &mut children);
                     y += part.height + laid.spacing.1;
@@ -3255,32 +3267,32 @@ impl Layouter<'_> {
                     // with as many rows above them as avoid the break before them, while a row
                     // stays on this page, as in Chrome (CSS Fragmentation 3, §4.4). Where none
                     // would, a table that starts on the page moves to the next one whole.
-                    let mut cut = (index, children.len(), y);
-                    for &(row, count, before) in placed_rows.iter().rev() {
+                    let mut cut = row_start(index, &children, y);
+                    for &start in placed_rows.iter().rev() {
                         // (Only rows placed whole right above, not rows that broke.)
-                        let mut last = row;
+                        let mut last = start.row;
                         while last + 1 < body.len() && self.spans_into(&laid, body[last], body[last + 1]) {
                             last += 1;
                         }
-                        if last + 1 != cut.0
+                        if last + 1 != cut.row
                             || !self.avoids_break(
                                 self.tree
-                                    .break_between_rows(parts(body[last]), parts(body[cut.0])),
+                                    .break_between_rows(parts(body[last]), parts(body[cut.row])),
                             )
                         {
                             break;
                         }
-                        cut = (row, count, before);
+                        cut = start;
                     }
-                    if cut.0 != index {
-                        if placed_rows.first().is_some_and(|&(row, ..)| row == cut.0) {
+                    if cut.row != index {
+                        if placed_rows.first().is_some_and(|start| start.row == cut.row) {
                             if token.is_none() && !space.at_top && caption_height == Au::ZERO {
                                 return None;
                             }
                         } else {
-                            children.truncate(cut.1);
-                            y = cut.2;
-                            index = cut.0;
+                            take_back(cut, &mut children);
+                            y = cut.y;
+                            index = cut.row;
                         }
                     }
                     next = Some(BreakToken::Table {
@@ -3294,7 +3306,7 @@ impl Layouter<'_> {
                     break;
                 }
             }
-            placed_rows.push((index, children.len(), y));
+            placed_rows.push(row_start(index, &children, y));
             place_rows(group, &mut y, &mut children);
             index = end + 1;
         }
@@ -4099,6 +4111,20 @@ impl Layouter<'_> {
             .map(|entry| entry.into_fragment(self, laid))
             .collect()
     }
+}
+
+/// Where rows placed whole on a page start (see [`Layouter::table`]): their index in the body,
+/// the place in the table, and how much of the page the rows above them make up.
+#[derive(Clone, Copy)]
+struct RowStart {
+    row: usize,
+    y: Au,
+    /// The number of the table's children above.
+    children: usize,
+    /// The number of rows placed whole above, the header's among them.
+    placed: usize,
+    /// The number of entries of [`Laid::placed_cells`] above.
+    cells: usize,
 }
 
 /// A child of a table's fragment, or the children of a positioned row or row group gathered
