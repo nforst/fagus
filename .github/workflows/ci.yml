@@ -194,15 +194,18 @@ jobs:
   fuzz:
     name: fuzz targets build
     runs-on: ubuntu-latest
+    env:
+      # Pinned for the reason given in fuzz.yml; change both together.
+      FUZZ_TOOLCHAIN: nightly-2026-12-28
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: nightly
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-      - run: cargo +nightly check --locked --bins
+      - run: cargo "+$FUZZ_TOOLCHAIN" check --locked --bins
         working-directory: fuzz
 
   # The experimental C library (crates/fagus-ffi, docs/ffi.md) called from PHP through FFI. Its
