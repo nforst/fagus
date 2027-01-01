@@ -62,6 +62,11 @@ export interface EngineOptions {
   /** Whether the worker renders in its sandbox on Linux (docs/cli.md#sandbox); true if left out. */
   readonly sandbox?: boolean | undefined;
   /**
+   * Directories the sandboxed worker may read besides fonts on Linux (`--allow-read`,
+   * docs/cli.md#sandbox); every file if left out or empty.
+   */
+  readonly allowRead?: readonly string[] | undefined;
+  /**
    * Megabytes a document may take, all its parts together (an estimate); one that needs more
    * fails with `limit.memory`. 2048 if left out, none if 0.
    */
@@ -173,6 +178,7 @@ export class Engine {
   readonly #maxMemory: number | undefined;
   readonly #onWarning: ((message: string) => void) | undefined;
   readonly #sandbox: boolean;
+  readonly #allowRead: readonly string[];
   readonly #memoryBudget: number | undefined;
   readonly #timeLimit: number | undefined;
   readonly #runner: readonly string[] | undefined;
@@ -202,9 +208,8 @@ export class Engine {
     }
     const runner = (options as RunnerOptions)[RUNNER];
     const timeout = option(options, 'timeout', 'a number of seconds above 0', (value) => isFiniteNumber(value) && value > 0) ?? 60;
-    const fontDirectories = option(options, 'fontDirectories', 'an array of paths (strings that are not empty)', (value) => (
-      Array.isArray(value) && value.every((directory) => typeof directory === 'string' && directory !== '')
-    ));
+    const fontDirectories = option(options, 'fontDirectories', 'an array of paths (strings that are not empty)', isPathList);
+    const allowRead = option(options, 'allowRead', 'an array of paths (strings that are not empty)', isPathList);
     this.#binary = option(options, 'binary', 'a path (a string that is not empty)', (value) => typeof value === 'string' && value !== '');
     this.#fontDirectories = [...(fontDirectories ?? [])];
     this.#sansSerif = option(options, 'sansSerif', 'a string', isString);
@@ -217,6 +222,7 @@ export class Engine {
     this.#maxMemory = option(options, 'maxMemory', 'a whole number of megabytes of at least 1', isPositiveInteger);
     this.#onWarning = option(options, 'onWarning', 'a function', (value) => typeof value === 'function');
     this.#sandbox = option(options, 'sandbox', 'a boolean', isBoolean) ?? true;
+    this.#allowRead = [...(allowRead ?? [])];
     this.#memoryBudget = option(options, 'memoryBudget', 'a number of megabytes of at least 0', (value) => isFiniteNumber(value) && value >= 0);
     this.#timeLimit = option(options, 'timeLimit', 'a number of seconds of at least 0', (value) => isFiniteNumber(value) && value >= 0);
     this.#runner = runner === undefined ? undefined : [...runner];
@@ -526,6 +532,9 @@ export class Engine {
     if (!this.#sandbox) {
       args.push('--no-sandbox');
     }
+    for (const directory of this.#allowRead) {
+      args.push(`--allow-read=${directory}`);
+    }
     const [command, ...prefix] = runner ?? [binary];
     const worker = Worker.spawn(command ?? binary, runner === undefined ? args : [...prefix, binary, ...args], binary, this.#timeout);
     const abort = (): void => worker.kill(signal?.reason);
@@ -691,6 +700,10 @@ function option<K extends keyof EngineOptions>(
   }
 
   return value as Exclude<EngineOptions[K], undefined>;
+}
+
+function isPathList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((directory) => typeof directory === 'string' && directory !== '');
 }
 
 function isString(value: unknown): value is string {

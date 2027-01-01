@@ -1168,6 +1168,7 @@ units are those of the PHP package: seconds and megabytes, not milliseconds and 
 | `maxMemory` | `number`, none | Megabytes of resident memory: a worker that has more after a document is replaced with a new one. The worker tells its size on Linux (now), macOS and FreeBSD (its peak); on Windows the limit does not apply. A whole number of at least 1; no limit if left out. |
 | `onWarning` | `(message: string) => void`, none | Receives the engine's warnings: so far, that the binary is of another release than the package ([below](#warnings)). If left out, they go to `process.emitWarning()`. |
 | `sandbox` | `boolean`, `true` | Whether the worker renders in its sandbox on Linux, without network, programs or writing files ([cli.md](cli.md#sandbox)). `false` starts it with `--no-sandbox`. |
+| `allowRead` | `string[]`, `[]` | Directories the sandboxed worker may read besides fonts on Linux ([cli.md](cli.md#sandbox)). Each entry is passed as `--allow-read`; every file is readable if left out or empty. |
 | `memoryBudget` | `number`, `2048` | Megabytes one document may take, all its parts together ([limits](#limits)). A document that needs more rejects with a `RenderError` with the diagnostic `limit.memory`. None if `0`. |
 | `timeLimit` | `number`, a tenth less than `timeout` | Seconds one document may take in all. A document that takes longer rejects with a `RenderError` with the diagnostic `limit.time`, and the worker goes on. None if `0`. |
 
