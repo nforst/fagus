@@ -119,17 +119,19 @@ describe('engine', () => {
       serif: 'Lora',
       monospace: 'Iosevka',
       sandbox: false,
+      allowRead: [directory],
     });
 
     // Each value joined to its option, so that one that begins with `-` is not taken for an option.
     assert.deepEqual((await render(engine)).args, [
       'worker', `--font-dir=${directory}`, '--system-fonts', '--locale=de-DE',
       '--sans-serif=Inter', '--serif=Lora', '--monospace=Iosevka', '--no-sandbox',
+      `--allow-read=${directory}`,
     ]);
     await engine.close();
 
-    const dashed = fakeEngine({}, { sansSerif: '-Foo', locale: '' });
-    assert.deepEqual((await render(dashed)).args, ['worker', '--sans-serif=-Foo'], 'an empty locale is left out');
+    const dashed = fakeEngine({}, { sansSerif: '-Foo', locale: '', allowRead: ['-assets'] });
+    assert.deepEqual((await render(dashed)).args, ['worker', '--sans-serif=-Foo', '--allow-read=-assets'], 'an empty locale is left out');
     await dashed.close();
   });
 
@@ -225,6 +227,9 @@ describe('engine', () => {
       [{ timeLimit: true }, "The engine's timeLimit must be a number of seconds of at least 0, or left out, not true."],
       [{ systemFonts: 'yes' }, "The engine's systemFonts must be a boolean, or left out, not 'yes'."],
       [{ sandbox: 0 }, "The engine's sandbox must be a boolean, or left out, not 0."],
+      [{ allowRead: '/assets' }, "The engine's allowRead must be an array of paths (strings that are not empty), or left out, not '/assets'."],
+      [{ allowRead: ['/assets', 3] }, "The engine's allowRead must be an array of paths (strings that are not empty), or left out, not array."],
+      [{ allowRead: [''] }, "The engine's allowRead must be an array of paths (strings that are not empty), or left out, not array."],
       [{ fontDirectories: '/fonts' }, "The engine's fontDirectories must be an array of paths (strings that are not empty), or left out, not '/fonts'."],
       [{ fontDirectories: ['/fonts', 3] }, "The engine's fontDirectories must be an array of paths (strings that are not empty), or left out, not array."],
       [{ fontDirectories: [''] }, "The engine's fontDirectories must be an array of paths (strings that are not empty), or left out, not array."],
@@ -242,7 +247,7 @@ describe('engine', () => {
 
     const nulls = Object.fromEntries([
       'binary', 'fontDirectories', 'sansSerif', 'serif', 'monospace', 'timeout', 'systemFonts', 'locale',
-      'maxDocuments', 'maxMemory', 'onWarning', 'sandbox', 'memoryBudget', 'timeLimit',
+      'maxDocuments', 'maxMemory', 'onWarning', 'sandbox', 'allowRead', 'memoryBudget', 'timeLimit',
     ].map((name) => [name, null]));
     assert.ok(new Engine(any(nulls)) instanceof Engine);
   });

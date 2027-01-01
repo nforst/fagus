@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Node.js: `Engine` takes `allowRead`, passing each directory as `--allow-read` to `fagus worker` so the Linux sandbox can be restricted to specific directories besides fonts ([node.md](docs/node.md#options)).
+
 ### Changed
 
 - Rust: signing and password protection are behind the Cargo features `sign` and `encrypt` of the crate `fagus`, both on by default, so that a program that needs neither can leave out their cryptography: without them, `cargo tree -e normal -p fagus` lists 203 crates instead of 285. `sign` brings `Signature` and the types around it, `Document::sign`, `Sign` and `fagus::sign`; `encrypt` brings `Encryption`, `Permission` and `Document::encrypt`; `Sign::encryption` needs both, and with `sign` alone an encrypted PDF is refused. Without `encrypt`, `Output::encrypted` is always `false`. A program that turns the default features off (`default-features = false`, to do without `parallel`) and signs or encrypts adds them to its dependency, `fagus = { git = "https://github.com/nforst/fagus", tag = "v1.6.0", default-features = false, features = ["sign", "encrypt"] }`; nothing else changes. The binary, the worker, the PHP and Node.js packages and the C library sign and encrypt as before ([rust.md](docs/rust.md#features), [#25](https://github.com/nforst/fagus/issues/25)).
